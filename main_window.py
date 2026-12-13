@@ -300,6 +300,15 @@ class MixPage(QWidget):
         self.bar.hide()
         lay.addWidget(self.bar)
 
+        # "Step 1 of 3 · Reading the mix · 0:12": the clock keeps moving so a slow step still looks alive.
+        self.step_lbl = _label("", "muted")
+        self.step_lbl.hide()
+        lay.addWidget(self.step_lbl)
+        self._step = ""
+        self._started = 0.0
+        self._clock_timer = QTimer(self)
+        self._clock_timer.timeout.connect(self._show_step)
+
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(["", "TIME", "TRACK  (double-click to fix, or paste a YouTube link)", "YOUTUBE MATCH", "STATUS"])
         self.table.verticalHeader().setVisible(False)
@@ -363,6 +372,26 @@ class MixPage(QWidget):
             self.bar.setRange(0, 1000)
             self.bar.setValue(int(min(1.0, frac) * 1000))
 
+    STEPS = ("Reading the mix", "Finding each track on YouTube", "Downloading into the crate")
+
+    def _set_step(self, n: int):
+        """n = 1..3 starts that step's clock; 0 hides the step line."""
+        import time
+        if not n:
+            self._clock_timer.stop()
+            self.step_lbl.hide()
+            return
+        self._step = f"Step {n} of 3 · {self.STEPS[n - 1]}"
+        self._started = time.monotonic()
+        self._clock_timer.start(1000)
+        self._show_step()
+        self.step_lbl.show()
+
+    def _show_step(self):
+        import time
+        elapsed = int(time.monotonic() - self._started)
+        self.step_lbl.setText(f"{self._step} · {elapsed // 60}:{elapsed % 60:02d}")
+
     def _on_identify_status(self, msg: str, frac: float):
         self.status.setText(msg)
         self._progress(frac)
@@ -374,6 +403,7 @@ class MixPage(QWidget):
         self.build_btn.setEnabled(not busy and bool(self.tracks))
         if not busy:
             self.bar.hide()
+            self._set_step(0)
 
     # ---- step 1: identify
     def find_tracks(self):
@@ -386,8 +416,9 @@ class MixPage(QWidget):
         self.pill.hide()
         self.open_btn.setEnabled(False)
         self._busy(True)
-        self.status.setText("Reading the mix…")
+        self.status.setText("Reading the mix: asking YouTube for its title, length, chapters and description…")
         self._progress(-1)
+        self._set_step(1)
         w = IdentifyWorker(url, self.chk_shazam.isChecked())
         w.status.connect(self._on_identify_status)
         w.done.connect(self.on_identified)
@@ -417,8 +448,10 @@ class MixPage(QWidget):
             return
         source = {"chapters": "the video's chapters", "description": "the tracklist in the description",
                   "comments": "a tracklist in the comments", "Shazam": "Shazam"}[result["source"]]
-        self.status.setText(f"Found {len(tracks)} tracks from {source}. Finding the official audio for each on YouTube…")
+        self._found_from = f"Found {len(tracks)} tracks from {source}."
+        self.status.setText(f"{self._found_from} Searching YouTube for the official audio of each one…")
         self._progress(0)
+        self._set_step(2)
 
         self.table.setColumnHidden(COL_TIME, all(t.get("start") is None for t in tracks))
         self._filling = True
@@ -476,8 +509,14 @@ class MixPage(QWidget):
 
     def on_matched(self, row: int, cands: List[Dict]):
         self.cands[row] = cands
-        if self.table.rowCount():
-            self._progress(len(self.cands) / self.table.rowCount())
+        total = self.table.rowCount()
+        if total:
+            self._progress(len(self.cands) / total)
+            if len(self.cands) < total:
+                track = self.tracks[row]
+                name = f"{track['artist']} - {track['title']}" if track.get("artist") else track.get("title", "")
+                self.status.setText(f"{getattr(self, '_found_from', '')} Matched {len(self.cands)} of {total} "
+                                    f"on YouTube (just did: {name[:60]})…")
         combo = QComboBox()
         self.table.setCellWidget(row, COL_MATCH, combo)
         if not cands:
@@ -536,7 +575,9 @@ class MixPage(QWidget):
         self._busy(True)
         self.status.setText(f"Downloading {len(jobs)} tracks into the crate “{crate}”…")
         self._build_pct = {job[0]: 0.0 for job in jobs}
+        self._build_crate_name = crate
         self._progress(0)
+        self._set_step(3)
         w = BuildWorker(jobs, crate, self.ov.audio_format(), self.ov.base_dir(), self.ov.dj_target())
         w.row_status.connect(self._on_build_status)
         w.done.connect(self.on_built)
@@ -552,6 +593,11 @@ class MixPage(QWidget):
             pct = 100.0  # finished, or failed: either way this track is done
         self._build_pct[row] = pct
         self._progress(sum(self._build_pct.values()) / (100.0 * len(self._build_pct)))
+        done = sum(1 for v in self._build_pct.values() if v >= 100)
+        total = len(self._build_pct)
+        if done < total:
+            self.status.setText(f"Downloading into “{self._build_crate_name}”: {done} of {total} tracks done, "
+                                f"3 at a time. Each one is saved as 320 kbps audio with tags and cover art…")
 
     def on_built(self, ok: int, failed: int, folder: str):
         self._busy(False)

@@ -42,6 +42,10 @@ SHAZAM_TIMEOUT = 20     # seconds before giving up on one request
 SHAZAM_PAUSE = 60       # seconds to back off when Shazam says "rate limited"
 SHAZAM_MAX_PAUSES = 5
 
+# A link copied while a playlist or Mix plays carries "&list=…": read only that one video
+# (a Mix never ends). The timeout makes a stalled connection fail instead of hanging.
+_ONE_VIDEO = {"noplaylist": True, "socket_timeout": 30}
+
 # ---------------------------------------------------------------- tracklists
 
 _TS = r"(?<![\d:])(?:\d{1,2}:)?\d{1,2}:\d{2}(?![\d:])"
@@ -125,9 +129,10 @@ def _from_chapters(chapters: List[Dict]) -> List[Dict]:
 
 def _from_comments(url: str, progress: Progress) -> List[Dict]:
     if progress:
-        progress("Checking the comments for a tracklist…")
+        progress("No tracklist in the chapters or description. Reading the top comments, "
+                 "where DJs and fans often post one…")
     opts = {
-        "quiet": True, "no_warnings": True, "skip_download": True,
+        "quiet": True, "no_warnings": True, **_ONE_VIDEO, "skip_download": True,
         "ignore_no_formats_error": True, "getcomments": True,
         # top comments only, no replies: a tracklist is almost always pinned or near the top
         "extractor_args": {"youtube": {"max_comments": ["60", "60", "0", "0"], "comment_sort": ["top"]}},
@@ -150,7 +155,7 @@ def _from_comments(url: str, progress: Progress) -> List[Dict]:
 
 
 def fetch_mix_info(url: str) -> Dict:
-    opts = {"quiet": True, "no_warnings": True, "skip_download": True, "ignore_no_formats_error": True}
+    opts = {"quiet": True, "no_warnings": True, **_ONE_VIDEO, "skip_download": True, "ignore_no_formats_error": True}
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False) or {}
     return {
@@ -172,14 +177,17 @@ def _download_mix_audio(url: str, folder: Path, progress: Progress, cancelled: C
             raise RuntimeError("Cancelled")
         if progress and d.get("status") == "downloading":
             total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
-            pct = (d.get("downloaded_bytes") or 0) / total * 100 if total else 0
-            progress(f"Downloading the mix audio to listen to it… {pct:.0f}%", pct / 100)
+            done = d.get("downloaded_bytes") or 0
+            pct = done / total * 100 if total else 0
+            size = f"{done / 1e6:.0f} of {total / 1e6:.0f} MB" if total else f"{done / 1e6:.0f} MB"
+            progress(f"No tracklist anywhere, so the app will listen to the mix. "
+                     f"Downloading its audio first: {size} ({pct:.0f}%)…", pct / 100)
 
     opts = {
         # The same stream normal downloads use; YouTube refuses some low-bitrate ones (403).
         "format": "bestaudio/best",
         "outtmpl": str(folder / "mix.%(ext)s"),
-        "quiet": True, "no_warnings": True, "noprogress": True,
+        "quiet": True, "no_warnings": True, **_ONE_VIDEO, "noprogress": True,
         "concurrent_fragment_downloads": 8,
         "progress_hooks": [hook],
     }
@@ -271,11 +279,14 @@ def recognize_audio(
                         if cancelled():
                             return
                         if progress:
-                            progress(f"Shazam asked us to slow down… waiting {left}s, then carrying on", i / len(offsets))
+                            progress(f"Shazam asked us to slow down. Waiting {left}s, then carrying on "
+                                     f"from {_clock(offset)} in the mix…", i / len(offsets))
                         await asyncio.sleep(1)
             if progress:
                 found = len({h["key"] for h in hits.values()})
-                progress(f"Listening with Shazam… {i + 1}/{len(offsets)} clips, {found} tracks so far",
+                progress(f"Listening with Shazam: clip {i + 1} of {len(offsets)} "
+                         f"({_clock(offset)} of {_clock(duration)} into the mix). "
+                         f"{found} track{'s' if found != 1 else ''} recognised so far…",
                          (i + 1) / len(offsets))
             await asyncio.sleep(SHAZAM_GAP)
 
@@ -294,6 +305,12 @@ def recognize_audio(
     return tracks
 
 
+def _clock(seconds: int) -> str:
+    m, s = divmod(int(seconds or 0), 60)
+    h, m = divmod(m, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
 def identify_mix(
     url: str,
     force_shazam: bool = False,
@@ -305,9 +322,13 @@ def identify_mix(
     Tracks are in mix order: {"start", "artist", "title"}.
     """
     if progress:
-        progress("Reading the mix…")
+        progress("Reading the mix: asking YouTube for its title, length, chapters and description. "
+                 "This usually takes 5–10 seconds…")
     info = fetch_mix_info(url)
     tracks, source = [], ""
+    if progress:
+        length = f", {_clock(info['duration'])} long" if info["duration"] else ""
+        progress(f"Got “{info['title']}”{length}. Looking for a tracklist in its chapters and description…")
     if not force_shazam:
         tracks = _from_chapters(info["chapters"])
         source = "chapters"
