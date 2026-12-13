@@ -6,6 +6,7 @@ The compact always-on-top bar (app.Overlay) is the other mode; both share settin
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+from PyQt6.QtCore import QObject
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QHeaderView,
@@ -136,6 +137,8 @@ class SearchPage(SearchMixin, QWidget):
 
 class IdentifyWorker(QThread):
     status = pyqtSignal(str, float)  # message, fraction 0..1 or -1 when unknown
+    info = pyqtSignal(dict)          # the mix's title and length, as soon as they are read
+    track_found = pyqtSignal(dict)   # each track the moment it is known, in mix order
     done = pyqtSignal(dict)
     failed = pyqtSignal(str)
 
@@ -151,7 +154,9 @@ class IdentifyWorker(QThread):
             self.done.emit(me.identify_mix(
                 self.url, self.force_shazam,
                 lambda msg, frac=None: self.status.emit(msg, -1.0 if frac is None else frac),
-                lambda: self._cancel))
+                lambda: self._cancel,
+                on_track=lambda t: self.track_found.emit(dict(t)),
+                on_info=lambda i: self.info.emit({k: i[k] for k in ("title", "duration")})))
         except Exception as e:
             self.failed.emit(str(e))
 
@@ -168,15 +173,22 @@ class MatchWorker(QThread):
     def cancel(self):
         self._cancel = True
 
-    def _one(self, artist: str, title: str) -> List[Dict]:
+    def _exact(self, url: str) -> List[Dict]:
+        return [dict(c, score=99, confidence="high") for c in search_youtube(url, base_dir=self.base_dir)[:1]]
+
+    def _one(self, artist: str, title: str, video_id: str = "") -> List[Dict]:
         text = f"{artist} - {title}" if artist else title
         if text.startswith("http"):  # a pasted YouTube link: use exactly that video
-            return [dict(c, score=99, confidence="high") for c in search_youtube(text, base_dir=self.base_dir)[:1]]
-        return me.match_track(artist, title, self.base_dir)
+            return self._exact(text)
+        cands = me.match_track(artist, title, self.base_dir)
+        if video_id:  # YouTube named the official track itself: put it first
+            known = self._exact(f"https://www.youtube.com/watch?v={video_id}")
+            cands = known + [c for c in cands if c.get("id") != video_id]
+        return cands
 
     def run(self):
         with ThreadPoolExecutor(4) as pool:
-            futures = {pool.submit(self._one, a, t): row for row, a, t in self.jobs}
+            futures = {pool.submit(self._one, *job[1:]): job[0] for job in self.jobs}
             for f in as_completed(futures):
                 if self._cancel:
                     break
@@ -187,89 +199,95 @@ class MatchWorker(QThread):
                 self.matched.emit(futures[f], cands)
 
 
-class BuildWorker(QThread):
-    """Downloads the chosen matches as "01 - Artist - Title" into one crate, in mix order."""
+class MixDownloader(QObject):
+    """
+    Downloads mix tracks into one crate as they are matched, three at a time, each saved as
+    "NN - Artist - Title" so the crate keeps mix order. Falls back to the next upload when
+    YouTube refuses one (age-restricted, removed, blocked here).
+    """
 
     row_status = pyqtSignal(int, str, str)  # row, text, state: loading / ok / error
-    done = pyqtSignal(int, int, str)        # ok, failed, crate folder
+    row_done = pyqtSignal(int, str)         # row, file path ("" = failed or stopped)
 
-    def __init__(self, jobs: List[tuple], crate: str, audio_format: str, base_dir: Path, dj_target: str):
+    def __init__(self, crate: str, audio_format: str, base_dir: Path):
         super().__init__()
-        self.jobs, self.crate, self.audio_format = jobs, crate, audio_format
-        self.base_dir, self.dj_target, self._cancel = base_dir, dj_target, False
+        self.crate, self.audio_format, self.base_dir = crate, audio_format, base_dir
+        self.pool = ThreadPoolExecutor(3)
+        self._cancel = False
 
     def cancel(self):
         self._cancel = True
+        self.pool.shutdown(wait=False, cancel_futures=True)
 
-    def run(self):
-        width = 3 if len(self.jobs) > 99 else 2
-        paths: Dict[int, Path] = {}
+    def submit(self, row: int, number: int, artist: str, title: str, cands: List[Dict], replace: str = ""):
+        self.row_status.emit(row, "queued", "")
+        self.pool.submit(self._run, row, number, artist, title, cands, replace)
 
-        def one(job):
-            row, number, artist, title, cands = job
-            error = ""
-            # The picked upload first; if YouTube refuses it (age-restricted, removed,
-            # blocked here), fall back to the next best matches.
-            for attempt, cand in enumerate(cands[:3]):
-                if self._cancel:
-                    self.row_status.emit(row, "stopped", "error")
-                    return
-                try:
-                    note = "" if attempt == 0 else f" (upload {attempt + 1})"
-                    self.row_status.emit(row, "0%" + note, "loading")
-                    path = download_youtube_track(
-                        dict(cand, artist=artist, title=title),
-                        progress_callback=lambda pct, _m: self.row_status.emit(row, f"{pct:.0f}%{note}", "loading"),
-                        target_crate=self.crate,
-                        audio_format=self.audio_format,
-                        base_dir=self.base_dir,
-                        file_stem=f"{number:0{width}d} - {artist} - {title}",
-                        track_number=number,
-                    )
-                    paths[number] = Path(path)
-                    self.row_status.emit(row, "✓ in crate" + (" (another upload)" if attempt else ""), "ok")
-                    return
-                except Exception as e:
-                    error = str(e)
-            reason = "age-restricted" if "age" in error.lower() else "unavailable" if "unavailable" in error.lower() else error[:50]
-            self.row_status.emit(row, f"failed: {reason}", "error")
-
-        with ThreadPoolExecutor(3) as pool:
-            list(pool.map(one, self.jobs))
-
-        folder = get_crate_folder(self.crate, self.base_dir)
-        ordered = [paths[n] for n in sorted(paths)]
-        if ordered and self.dj_target in ("vdj", "both"):
+    def _run(self, row, number, artist, title, cands, replace):
+        if self._cancel:
+            self.row_done.emit(row, "")
+            return
+        if replace:
+            Path(replace).unlink(missing_ok=True)  # a different upload was picked for this track
+        error = ""
+        for attempt, cand in enumerate(cands[:3]):
+            if self._cancel:
+                break
+            note = "" if attempt == 0 else f" (upload {attempt + 1})"
             try:
-                write_virtualdj_playlist(self.crate, ordered)
-                write_m3u(folder / f"{self.crate}.m3u", ordered)
-            except OSError:
-                pass
-        self.done.emit(len(paths), len(self.jobs) - len(paths), str(folder))
+                self.row_status.emit(row, "0%" + note, "loading")
+                path = download_youtube_track(
+                    dict(cand, artist=artist, title=title),
+                    progress_callback=lambda pct, _m: self.row_status.emit(row, f"{pct:.0f}%{note}", "loading"),
+                    target_crate=self.crate,
+                    audio_format=self.audio_format,
+                    base_dir=self.base_dir,
+                    file_stem=f"{number:02d} - {artist} - {title}",
+                    track_number=number,
+                )
+                self.row_status.emit(row, "✓ in crate" + (" (another upload)" if attempt else ""), "ok")
+                self.row_done.emit(row, str(path))
+                return
+            except Exception as e:
+                error = str(e)
+        if self._cancel:
+            self.row_status.emit(row, "stopped", "error")
+        else:
+            low = error.lower()
+            reason = "age-restricted" if "age" in low else "unavailable" if "unavailable" in low else error[:50]
+            self.row_status.emit(row, f"failed: {reason}", "error")
+        self.row_done.emit(row, "")
 
 
 COL_ON, COL_TIME, COL_TRACK, COL_MATCH, COL_STATUS = range(5)
 STATE_COLORS = {"loading": "#FBBF24", "ok": "#34D399", "error": "#F87171", "warn": "#FBBF24", "": "#8B90A0"}
+SOURCES = {"chapters": "the video's chapters", "description": "the tracklist in the description",
+           "comments": "a tracklist in the comments", "Shazam": "listening with Shazam",
+           "youtube": "the songs YouTube recognised in it"}
 
 
 class MixPage(QWidget):
+    """
+    Paste a mix → each track is listed the moment it is identified, matched on YouTube,
+    and (with "Download as found" on) downloaded into the crate straight away, so the
+    crate fills up while Shazam is still listening.
+    """
+
     def __init__(self, ov):
         super().__init__()
         self.ov = ov
-        self.tracks: List[Dict] = []
-        self.cands: Dict[int, List[Dict]] = {}
         self._identify: Optional[IdentifyWorker] = None
         self._matchers: List[MatchWorker] = []
-        self._build: Optional[BuildWorker] = None
-        self._filling = False
+        self._downloader: Optional[MixDownloader] = None
+        self._reset_state()
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 20, 24, 20)
         lay.setSpacing(10)
         lay.addWidget(_label("Mix → Crate", "h1"))
         lay.addWidget(_label(
-            "Paste a DJ mix. The app finds every track in it, picks the official audio on YouTube "
-            "and downloads them into a crate in the same order, so you can rebuild the mix.", "muted"))
+            "Paste a DJ mix. Each track appears as soon as it's identified, gets matched to its official "
+            "audio on YouTube and goes straight into a crate in mix order, so you can rebuild the mix.", "muted"))
 
         top = QHBoxLayout()
         self.url = QLineEdit()
@@ -283,9 +301,16 @@ class MixPage(QWidget):
         top.addWidget(self.stop_btn)
         lay.addLayout(top)
 
+        opts = QHBoxLayout()
+        self.chk_auto = QCheckBox("Download each track as soon as it's found")
+        self.chk_auto.setChecked(str(ov.settings.value("mix_auto", "true")).lower() not in ("false", "0"))
+        self.chk_auto.toggled.connect(self._on_auto_toggled)
+        opts.addWidget(self.chk_auto)
         self.chk_shazam = QCheckBox("Listen with Shazam even if the mix has a tracklist")
         self.chk_shazam.setToolTip("Use this when a tracklist is missing songs or out of order. Slower: it downloads the mix audio.")
-        lay.addWidget(self.chk_shazam)
+        opts.addWidget(self.chk_shazam)
+        opts.addStretch(1)
+        lay.addLayout(opts)
 
         self.status = _label("", "status")
         self.status.setMinimumHeight(36)
@@ -300,14 +325,12 @@ class MixPage(QWidget):
         self.bar.hide()
         lay.addWidget(self.bar)
 
-        # "Step 1 of 3 · Reading the mix · 0:12": the clock keeps moving so a slow step still looks alive.
-        self.step_lbl = _label("", "muted")
-        self.step_lbl.hide()
-        lay.addWidget(self.step_lbl)
-        self._step = ""
-        self._started = 0.0
+        # "2:41 · 9 found · 8 matched · 6 in crate": the clock keeps moving, so a slow step still looks alive.
+        self.summary = _label("", "muted")
+        self.summary.hide()
+        lay.addWidget(self.summary)
         self._clock_timer = QTimer(self)
-        self._clock_timer.timeout.connect(self._show_step)
+        self._clock_timer.timeout.connect(self._show_summary)
 
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(["", "TIME", "TRACK  (double-click to fix, or paste a YouTube link)", "YOUTUBE MATCH", "STATUS"])
@@ -320,7 +343,7 @@ class MixPage(QWidget):
         hh.setSectionResizeMode(COL_TRACK, QHeaderView.ResizeMode.Stretch)
         hh.setSectionResizeMode(COL_MATCH, QHeaderView.ResizeMode.Stretch)
         hh.setSectionResizeMode(COL_STATUS, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(COL_STATUS, 130)
+        self.table.setColumnWidth(COL_STATUS, 150)
         self.table.verticalHeader().setDefaultSectionSize(34)
         self.table.itemChanged.connect(self.on_item_changed)
         lay.addWidget(self.table, 1)
@@ -328,9 +351,10 @@ class MixPage(QWidget):
         bottom = QHBoxLayout()
         bottom.addWidget(_label("Crate:", "muted"))
         self.crate_name = QLineEdit()
-        self.crate_name.setPlaceholderText("Crate name")
+        self.crate_name.setPlaceholderText("Crate name (set from the mix's title)")
         bottom.addWidget(self.crate_name, 1)
         self.build_btn = _button("Download && build crate", self.build_crate, "primary")
+        self.build_btn.setToolTip("Download every ticked, matched track that isn't in the crate yet")
         self.build_btn.setEnabled(False)
         bottom.addWidget(self.build_btn)
         self.open_btn = _button("Open folder", lambda: open_folder(self._crate_folder()))
@@ -341,12 +365,33 @@ class MixPage(QWidget):
         bottom.addWidget(self.pill)
         lay.addLayout(bottom)
 
-    # ---- helpers
+    # ---- state
+    def _reset_state(self):
+        self.tracks: List[Dict] = []
+        self.cands: Dict[int, List[Dict]] = {}
+        self._picked: Dict[int, int] = {}       # row -> chosen upload in its list
+        self._dl: Dict[int, str] = {}           # row -> queued / loading / ok / error
+        self._paths: Dict[int, str] = {}        # row -> downloaded file
+        self._waiting: List[int] = []           # matched rows held until the name order is known
+        self._reversed: Optional[bool] = None   # hand-written list reads "Song - Artist"?
+        self._identifying = False
+        self._crate_locked = ""
+        self._note = ""
+        self._source = ""
+        self._mix_frac = -1.0
+        self._match_batch: List[int] = []
+        self._started = 0.0
+        self._filling = False
+
     def _crate(self) -> str:
-        return sanitize_crate_name(self.crate_name.text().strip()) or "Mix"
+        return self._crate_locked or sanitize_crate_name(self.crate_name.text().strip()) or "Mix"
 
     def _crate_folder(self) -> Path:
         return get_crate_folder(self._crate(), self.ov.base_dir())
+
+    def _ticked(self, row: int) -> bool:
+        item = self.table.item(row, COL_ON)
+        return bool(item) and item.checkState() == Qt.CheckState.Checked
 
     def _set_status(self, row: int, text: str, state: str = ""):
         item = self.table.item(row, COL_STATUS)
@@ -363,6 +408,11 @@ class MixPage(QWidget):
         combo.setEnabled(False)
         self.table.setCellWidget(row, COL_MATCH, combo)
 
+    def _busy(self) -> bool:
+        return (self._identifying or bool(self._matchers) or bool(self._match_batch)
+                or any(v in ("queued", "loading") for v in self._dl.values()))
+
+    # ---- progress
     def _progress(self, frac: float):
         """frac 0..1 fills the bar; a negative value shows a moving "working…" bar."""
         self.bar.show()
@@ -372,62 +422,121 @@ class MixPage(QWidget):
             self.bar.setRange(0, 1000)
             self.bar.setValue(int(min(1.0, frac) * 1000))
 
-    STEPS = ("Reading the mix", "Finding each track on YouTube", "Downloading into the crate")
-
-    def _set_step(self, n: int):
-        """n = 1..3 starts that step's clock; 0 hides the step line."""
-        import time
-        if not n:
-            self._clock_timer.stop()
-            self.step_lbl.hide()
-            return
-        self._step = f"Step {n} of 3 · {self.STEPS[n - 1]}"
-        self._started = time.monotonic()
-        self._clock_timer.start(1000)
-        self._show_step()
-        self.step_lbl.show()
-
-    def _show_step(self):
+    def _show_summary(self):
         import time
         elapsed = int(time.monotonic() - self._started)
-        self.step_lbl.setText(f"{self._step} · {elapsed // 60}:{elapsed % 60:02d}")
+        found = len(self.tracks)
+        matched = len(self.cands)
+        done = sum(1 for v in self._dl.values() if v == "ok")
+        failed = sum(1 for v in self._dl.values() if v == "error")
+        parts = [f"{elapsed // 60}:{elapsed % 60:02d}", f"{found} found", f"{matched} matched", f"{done} in crate"]
+        if failed:
+            parts.append(f"{failed} failed")
+        self.summary.setText("  ·  ".join(parts))
 
-    def _on_identify_status(self, msg: str, frac: float):
-        self.status.setText(msg)
-        self._progress(frac)
+    def _update_bar(self):
+        if self._identifying:
+            self._progress(self._mix_frac)  # Shazam / tracklist progress through the mix
+            return
+        todo = [r for r in range(len(self.tracks)) if self._ticked(r) and r in self.cands and self.cands[r]]
+        if todo and self.chk_auto.isChecked():
+            self._progress(sum(1 for r in todo if self._dl.get(r) in ("ok", "error")) / len(todo))
+        elif self._matchers:
+            self._progress(len(self.cands) / max(1, len(self.tracks)))
 
-    def _busy(self, busy: bool):
-        self.find_btn.setEnabled(not busy)
-        self.stop_btn.setVisible(busy)
-        self.url.setEnabled(not busy)
-        self.build_btn.setEnabled(not busy and bool(self.tracks))
-        if not busy:
+    def _set_running(self, running: bool):
+        import time
+        self.find_btn.setEnabled(not running)
+        self.stop_btn.setVisible(running)
+        self.url.setEnabled(not running)
+        self.crate_name.setEnabled(not self._crate_locked)
+        if running:
+            self._started = time.monotonic()
+            self._clock_timer.start(1000)
+            self.summary.show()
+            self._show_summary()
+        else:
+            self._clock_timer.stop()
+            self._show_summary()
             self.bar.hide()
-            self._set_step(0)
+        self._refresh_build_btn()
 
-    # ---- step 1: identify
+    def _refresh_build_btn(self):
+        pending = [r for r in range(len(self.tracks))
+                   if self._ticked(r) and self.cands.get(r) and self._dl.get(r) not in ("queued", "loading", "ok")]
+        self.build_btn.setEnabled(bool(pending))
+
+    # ---- 1: identify (tracks arrive one by one)
     def find_tracks(self):
         url = self.url.text().strip()
         if not url.startswith("http"):
             self.status.setText("Paste the link of a mix on YouTube (or SoundCloud / Mixcloud).")
             return
+        self.stop(quiet=True)
+        self._reset_state()
+        self._identifying = True
         self.table.setRowCount(0)
-        self.tracks, self.cands = [], {}
+        self.table.setColumnHidden(COL_TIME, False)
         self.pill.hide()
         self.open_btn.setEnabled(False)
-        self._busy(True)
+        if self.crate_name.property("auto"):
+            self.crate_name.clear()
         self.status.setText("Reading the mix: asking YouTube for its title, length, chapters and description…")
         self._progress(-1)
-        self._set_step(1)
+        self._set_running(True)
         w = IdentifyWorker(url, self.chk_shazam.isChecked())
         w.status.connect(self._on_identify_status)
+        w.info.connect(self._on_info)
+        w.track_found.connect(self.on_track_found)
         w.done.connect(self.on_identified)
         w.failed.connect(self.on_identify_failed)
         self._identify = w
         w.start()
 
+    def _on_identify_status(self, msg: str, frac: float):
+        if self.sender() is not self._identify:
+            return
+        self.status.setText(msg)
+        self._mix_frac = frac
+        self._update_bar()
+
+    def _on_info(self, info: Dict):
+        if self.sender() is not self._identify:
+            return
+        if not self.crate_name.text().strip() or self.crate_name.property("auto"):
+            self.crate_name.setText(me.crate_name_for(info["title"]))
+            self.crate_name.setProperty("auto", True)
+
+    def on_track_found(self, t: Dict):
+        if self.sender() is not self._identify:
+            return
+        row = len(self.tracks)
+        self.tracks.append(t)
+        self._filling = True
+        self.table.insertRow(row)
+        on = QTableWidgetItem()
+        on.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+        on.setCheckState(Qt.CheckState.Checked)
+        self.table.setItem(row, COL_ON, on)
+        start = t.get("start")
+        tm = QTableWidgetItem(me._clock(start) if start is not None else "")
+        tm.setFlags(Qt.ItemFlag.ItemIsEnabled)
+        tm.setForeground(QColor("#8B90A0"))
+        self.table.setItem(row, COL_TIME, tm)
+        self.table.setItem(row, COL_TRACK, QTableWidgetItem(f"{t['artist']} - {t['title']}" if t["artist"] else t["title"]))
+        self._searching(row)
+        st = QTableWidgetItem("matching…")
+        st.setFlags(Qt.ItemFlag.ItemIsEnabled)
+        self.table.setItem(row, COL_STATUS, st)
+        self._filling = False
+        self.table.scrollToItem(on)
+        self._queue_match(row)
+        self._show_summary()
+
     def on_identify_failed(self, err: str):
-        self._busy(False)
+        if self.sender() is not self._identify:
+            return
+        self._identifying = False
         if "Cancelled" in err:
             self.status.setText("Stopped.")
         elif "Shazam" in err:
@@ -435,46 +544,37 @@ class MixPage(QWidget):
         else:
             self.status.setText("Couldn't read this mix. Check the link, or try again in a minute.")
         self.status.setToolTip(err)
+        self._maybe_finish()
 
     def on_identified(self, result: Dict):
-        info, tracks = result["info"], result["tracks"]
-        self.tracks = tracks
-        if not self.crate_name.text().strip() or self.crate_name.property("auto"):
-            self.crate_name.setText(me.crate_name_for(info["title"]))
-            self.crate_name.setProperty("auto", True)
-        if not tracks:
-            self._busy(False)
-            self.status.setText("No tracks found in this mix. Try ticking “Listen with Shazam”.")
+        if self.sender() is not self._identify:
             return
-        source = {"chapters": "the video's chapters", "description": "the tracklist in the description",
-                  "comments": "a tracklist in the comments", "Shazam": "Shazam"}[result["source"]]
-        self._found_from = f"Found {len(tracks)} tracks from {source}."
-        self.status.setText(f"{self._found_from} Searching YouTube for the official audio of each one…")
-        self._progress(0)
-        self._set_step(2)
+        self._identifying = False
+        self._note = result.get("note") or ""
+        self._source = result["source"]
+        self.table.setColumnHidden(COL_TIME, all(t.get("start") is None for t in self.tracks))
+        if not self.tracks:
+            self.status.setText("No tracks found in this mix. Try ticking “Listen with Shazam”.")
+        else:
+            self._decide_order(final=True)
+            self.status.setText(f"Found {len(self.tracks)} tracks from {SOURCES[self._source]}. "
+                                + ("Matching and downloading the rest…" if self._busy() else ""))
+        self._maybe_finish()
 
-        self.table.setColumnHidden(COL_TIME, all(t.get("start") is None for t in tracks))
-        self._filling = True
-        self.table.setRowCount(len(tracks))
-        for row, t in enumerate(tracks):
-            on = QTableWidgetItem()
-            on.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
-            on.setCheckState(Qt.CheckState.Checked)
-            self.table.setItem(row, COL_ON, on)
-            tm = QTableWidgetItem(format_duration(t["start"]) if t.get("start") else ("0:00" if t.get("start") == 0 else ""))
-            tm.setFlags(Qt.ItemFlag.ItemIsEnabled)
-            tm.setForeground(QColor("#8B90A0"))
-            self.table.setItem(row, COL_TIME, tm)
-            name = f"{t['artist']} - {t['title']}" if t["artist"] else t["title"]
-            self.table.setItem(row, COL_TRACK, QTableWidgetItem(name))
-            self._searching(row)
-            st = QTableWidgetItem("")
-            st.setFlags(Qt.ItemFlag.ItemIsEnabled)
-            self.table.setItem(row, COL_STATUS, st)
-        self._filling = False
-        self._match([(row, t["artist"], t["title"]) for row, t in enumerate(tracks)])
+    # ---- 2: match on YouTube
+    def _queue_match(self, row: int):
+        """Batch rows that arrive together (a whole tracklist) into one matcher."""
+        self._match_batch.append(row)
+        if len(self._match_batch) == 1:
+            QTimer.singleShot(0, self._flush_matches)
 
-    # ---- step 2: match on YouTube
+    def _flush_matches(self):
+        rows, self._match_batch = self._match_batch, []
+        jobs = [(r, self.tracks[r]["artist"], self.tracks[r]["title"], self.tracks[r].get("video_id", ""))
+                for r in rows if r < len(self.tracks)]
+        if jobs:
+            self._match(jobs)
+
     def _match(self, jobs: List[tuple]):
         w = MatchWorker(jobs, self.ov.base_dir())
         w.matched.connect(self.on_matched)
@@ -485,139 +585,232 @@ class MixPage(QWidget):
     def _on_match_finished(self, w: MatchWorker):
         if w in self._matchers:
             self._matchers.remove(w)
-        if not self._matchers and not (self._build and self._build.isRunning()):
-            self._busy(False)
-            self._fix_names()
-            n = sum(1 for r in range(self.table.rowCount()) if self.cands.get(r))
-            unsure = sum(1 for r in range(self.table.rowCount())
-                         if self.cands.get(r) and self.cands[r][0]["confidence"] != "high")
-            msg = f"{n} of {self.table.rowCount()} tracks matched."
-            if unsure:
-                msg += f" {unsure} marked ⚠ need a look: pick another upload from the list, or fix the name."
-            self.status.setText(msg + " Untick anything you don't want, then Download & build crate.")
-
-    def _fix_names(self):
-        """Show the names the files will get: "Song - Artist" tracklists are turned round."""
-        rows = [r for r in range(self.table.rowCount()) if self.cands.get(r) and not self.tracks[r].get("fixed")]
-        reversed_mix = me.mix_is_reversed([(self.tracks[r], self.cands[r][0]) for r in rows])
-        self._filling = True
-        for r in rows:
-            artist, title = me.names_for(self.tracks[r], self.cands[r][0], reversed_mix)
-            self.tracks[r].update(artist=artist, title=title, fixed=True)
-            self.table.item(r, COL_TRACK).setText(f"{artist} - {title}")
-        self._filling = False
+        self._maybe_finish()
 
     def on_matched(self, row: int, cands: List[Dict]):
+        if self.sender() not in self._matchers or row >= len(self.tracks):
+            return
         self.cands[row] = cands
-        total = self.table.rowCount()
-        if total:
-            self._progress(len(self.cands) / total)
-            if len(self.cands) < total:
-                track = self.tracks[row]
-                name = f"{track['artist']} - {track['title']}" if track.get("artist") else track.get("title", "")
-                self.status.setText(f"{getattr(self, '_found_from', '')} Matched {len(self.cands)} of {total} "
-                                    f"on YouTube (just did: {name[:60]})…")
+        self._picked[row] = 0
         combo = QComboBox()
         self.table.setCellWidget(row, COL_MATCH, combo)
         if not cands:
             combo.addItem("no match: double-click the track to fix the name")
             combo.setEnabled(False)
             self._set_status(row, "not found", "error")
+            self._filling = True
             self.table.item(row, COL_ON).setCheckState(Qt.CheckState.Unchecked)
+            self._filling = False
+        else:
+            for c in cands:
+                mark = "" if c["confidence"] == "high" else "⚠ "
+                local = " · in library" if c.get("downloaded") else ""
+                combo.addItem(f"{mark}{c.get('raw_title')}  ·  {c.get('uploader') or '?'}  ·  "
+                              f"{format_duration(c.get('duration') or 0)}{local}")
+                combo.setItemData(combo.count() - 1, c.get("url"), Qt.ItemDataRole.ToolTipRole)
+            sure = cands[0]["confidence"] == "high"
+            self._set_status(row, "ready" if sure else "⚠ check match", "" if sure else "warn")
+            combo.currentIndexChanged.connect(lambda i, row=row: self._on_pick(row, i))
+            if self.tracks[row].get("fixed"):
+                self._ready(row)
+            else:
+                self._waiting.append(row)
+                self._decide_order()
+        self._show_summary()
+        self._update_bar()
+        self._refresh_build_btn()
+
+    def _decide_order(self, final: bool = False):
+        """
+        Hand-written tracklists may read "Song - Artist". Decide once, from the first few
+        matches (or all of them, when that's all there is), then name every row the same way.
+        """
+        if not self._waiting:
             return
-        for c in cands:
-            mark = "" if c["confidence"] == "high" else "⚠ "
-            local = " · in library" if c.get("downloaded") else ""
-            combo.addItem(f"{mark}{c.get('raw_title')}  ·  {c.get('uploader') or '?'}  ·  {format_duration(c.get('duration') or 0)}{local}")
-            combo.setItemData(combo.count() - 1, c.get("url"), Qt.ItemDataRole.ToolTipRole)
-        combo.setEnabled(True)
-        sure = cands[0]["confidence"] == "high"
-        self._set_status(row, "ready" if sure else "⚠ check match", "" if sure else "warn")
-        combo.currentIndexChanged.connect(lambda _i, row=row: self._set_status(row, "ready (picked)", ""))
+        if self._reversed is None:
+            unfixed = [r for r in range(len(self.tracks)) if not self.tracks[r].get("fixed")]
+            matched = [r for r in unfixed if self.cands.get(r)]
+            enough = len(matched) >= min(5, len(unfixed)) and (final or not self._identifying or len(unfixed) >= 5)
+            if not enough:
+                return
+            self._reversed = me.mix_is_reversed([(self.tracks[r], self.cands[r][0]) for r in matched])
+        rows, self._waiting = self._waiting, []
+        self._filling = True
+        for r in rows:
+            artist, title = me.names_for(self.tracks[r], self.cands[r][0], self._reversed)
+            self.tracks[r].update(artist=artist, title=title, fixed=True)
+            self.table.item(r, COL_TRACK).setText(f"{artist} - {title}")
+        self._filling = False
+        for r in rows:
+            self._ready(r)
+
+    def _ready(self, row: int):
+        """A matched, correctly named row: download it now if auto-download is on."""
+        if self.chk_auto.isChecked() and self._ticked(row) and self._dl.get(row) not in ("queued", "loading", "ok"):
+            self._download(row)
+
+    # ---- 3: download into the crate
+    def _download(self, row: int, replace: str = ""):
+        cands = self.cands.get(row) or []
+        if not cands:
+            return
+        if not self._downloader:
+            self._crate_locked = sanitize_crate_name(self.crate_name.text().strip()) or "Mix"
+            self.crate_name.setText(self._crate_locked)
+            self.crate_name.setProperty("auto", False)
+            self.crate_name.setEnabled(False)
+            d = MixDownloader(self._crate_locked, self.ov.audio_format(), self.ov.base_dir())
+            d.row_status.connect(self._on_dl_status)
+            d.row_done.connect(self._on_dl_done)
+            self._downloader = d
+            self.pill.show()
+            self.open_btn.setEnabled(True)
+        picked = self._picked.get(row, 0)
+        ordered = [cands[picked]] + [c for i, c in enumerate(cands) if i != picked and c["confidence"] == "high"]
+        t = self.tracks[row]
+        self._dl[row] = "queued"
+        self._downloader.submit(row, row + 1, t["artist"] or "Unknown", t["title"], ordered, replace)
+        self._update_bar()
+        self._refresh_build_btn()
+        if not self.stop_btn.isVisible():
+            self._set_running(True)
+
+    def _on_dl_status(self, row: int, text: str, state: str):
+        if self.sender() is not self._downloader or row >= len(self.tracks):
+            return
+        if state == "ok" and self.cands.get(row) and self.cands[row][self._picked.get(row, 0)]["confidence"] != "high":
+            text, state = text + " · ⚠ check", "warn"
+        self._set_status(row, text, state)
+        if state in ("loading",) or text == "queued":
+            self._dl[row] = "loading" if state == "loading" else "queued"
+
+    def _on_dl_done(self, row: int, path: str):
+        if self.sender() is not self._downloader or row >= len(self.tracks):
+            return
+        self._dl[row] = "ok" if path else "error"
+        if path:
+            self._paths[row] = path
+            self._write_playlists()
+        self._show_summary()
+        self._update_bar()
+        self._maybe_finish()
+
+    def _write_playlists(self):
+        """VirtualDJ gets an ordered playlist; it's rewritten after every track so it grows with the crate."""
+        if self.ov.dj_target() not in ("vdj", "both"):
+            return
+        folder = self._crate_folder()
+        ordered = ordered_tracks(folder)
+        try:
+            write_virtualdj_playlist(self._crate_locked, ordered)
+            write_m3u(folder / f"{self._crate_locked}.m3u", ordered)
+        except OSError:
+            pass
+
+    def build_crate(self):
+        """Manual mode, or anything left over: download every ticked, matched track not in the crate yet."""
+        self._decide_order(final=True)
+        rows = [r for r in range(len(self.tracks))
+                if self._ticked(r) and self.cands.get(r) and self._dl.get(r) not in ("queued", "loading", "ok")]
+        if not rows:
+            self.status.setText("Nothing to download: tick at least one matched track.")
+            return
+        for r in rows:
+            self._download(r)
+        self.status.setText(f"Downloading {len(rows)} tracks into “{self._crate_locked}”, 3 at a time…")
+
+    # ---- edits while it runs
+    def _on_pick(self, row: int, index: int):
+        """Another upload picked: use it, and swap the file if this track was already downloaded."""
+        self._picked[row] = max(0, index)
+        if self._dl.get(row) == "ok":
+            self._download(row, replace=self._paths.get(row, ""))
+        elif self._dl.get(row) == "error":
+            self._download(row)
+        else:
+            self._set_status(row, "ready (picked)", "")
+
+    def _on_auto_toggled(self, on: bool):
+        self.ov.settings.setValue("mix_auto", on)
+        if on:
+            for r in range(len(self.tracks)):
+                if self.cands.get(r) and self.tracks[r].get("fixed"):
+                    self._ready(r)
 
     def on_item_changed(self, item: QTableWidgetItem):
-        if self._filling or item.column() != COL_TRACK:
+        if self._filling:
+            return
+        row = item.row()
+        if item.column() == COL_ON:
+            if self._ticked(row) and self.cands.get(row) and self.tracks[row].get("fixed"):
+                self._ready(row)
+            self._refresh_build_btn()
+            self._update_bar()
+            return
+        if item.column() != COL_TRACK:
             return
         text = item.text().strip()
-        row = item.row()
         if text.startswith("http"):
             artist, title = "", text
         else:
             parsed = me.parse_track_line(text, start=0) or {"artist": "", "title": text}
             artist, title = parsed["artist"], parsed["title"]
         self.tracks[row].update(artist=artist, title=title, fixed=True)  # the user's spelling wins
+        self.tracks[row].pop("video_id", None)
         self.cands.pop(row, None)
+        if self._dl.get(row) == "ok":
+            Path(self._paths.pop(row, "")).unlink(missing_ok=True)  # it was the wrong song
+            self._dl.pop(row, None)
         self._searching(row)
+        self._filling = True
         self.table.item(row, COL_ON).setCheckState(Qt.CheckState.Checked)
-        self._set_status(row, "searching…", "loading")
-        self._busy(True)
-        self._match([(row, artist, title)])
+        self._filling = False
+        self._set_status(row, "matching…", "loading")
+        if not self.stop_btn.isVisible():
+            self._set_running(True)
+        self._match([(row, artist, title, "")])
 
-    # ---- step 3: download into a crate
-    def build_crate(self):
-        jobs = []
-        for row in range(self.table.rowCount()):
-            cands = self.cands.get(row)
-            if self.table.item(row, COL_ON).checkState() != Qt.CheckState.Checked or not cands:
-                continue
-            combo = self.table.cellWidget(row, COL_MATCH)
-            picked = max(0, combo.currentIndex()) if isinstance(combo, QComboBox) else 0
-            ordered = [cands[picked]] + [c for i, c in enumerate(cands) if i != picked and c["confidence"] == "high"]
-            t = self.tracks[row]
-            artist, title = (t["artist"], t["title"]) if t.get("artist") else me.names_for(t, ordered[0])
-            jobs.append((row, len(jobs) + 1, artist, title, ordered))
-        if not jobs:
-            self.status.setText("Nothing to download: tick at least one matched track.")
+    # ---- end
+    def _maybe_finish(self):
+        if self._busy():
             return
-        crate = self._crate()
-        self.crate_name.setText(crate)
-        self.crate_name.setProperty("auto", False)
-        self._busy(True)
-        self.status.setText(f"Downloading {len(jobs)} tracks into the crate “{crate}”…")
-        self._build_pct = {job[0]: 0.0 for job in jobs}
-        self._build_crate_name = crate
-        self._progress(0)
-        self._set_step(3)
-        w = BuildWorker(jobs, crate, self.ov.audio_format(), self.ov.base_dir(), self.ov.dj_target())
-        w.row_status.connect(self._on_build_status)
-        w.done.connect(self.on_built)
-        self._build = w
-        w.start()
-
-    def _on_build_status(self, row: int, text: str, state: str):
-        self._set_status(row, text, state)
-        if state == "loading":
-            m = re.match(r"(\d+)%", text)
-            pct = float(m.group(1)) if m else 0.0
-        else:
-            pct = 100.0  # finished, or failed: either way this track is done
-        self._build_pct[row] = pct
-        self._progress(sum(self._build_pct.values()) / (100.0 * len(self._build_pct)))
-        done = sum(1 for v in self._build_pct.values() if v >= 100)
-        total = len(self._build_pct)
-        if done < total:
-            self.status.setText(f"Downloading into “{self._build_crate_name}”: {done} of {total} tracks done, "
-                                f"3 at a time. Each one is saved as 320 kbps audio with tags and cover art…")
-
-    def on_built(self, ok: int, failed: int, folder: str):
-        self._busy(False)
-        target = self.ov.dj_target()
-        where = {"serato": "Serato (Crates → YouTube → this crate)",
-                 "vdj": "VirtualDJ (Lists & Advice → Playlists, or this folder)",
-                 "both": "Serato's crates and VirtualDJ's playlists"}[target]
-        msg = f"Done: {ok} tracks in “{Path(folder).name}”, numbered in mix order. Find it in {where}."
+        self._set_running(False)
+        ok = sum(1 for v in self._dl.values() if v == "ok")
+        failed = sum(1 for v in self._dl.values() if v == "error")
+        unsure = sum(1 for r, c in self.cands.items() if c and c[self._picked.get(r, 0)]["confidence"] != "high")
+        if not self.tracks:
+            return
+        parts = [f"Found {len(self.tracks)} tracks from {SOURCES.get(self._source, 'the mix')}."]
+        if ok:
+            where = {"serato": "Serato (Crates → YouTube)", "vdj": "VirtualDJ (Lists & Advice → Playlists)",
+                     "both": "Serato's crates and VirtualDJ's playlists"}[self.ov.dj_target()]
+            parts.append(f"{ok} in “{self._crate_locked}”, numbered in mix order: find it in {where}.")
+        elif not self.chk_auto.isChecked():
+            parts.append("Untick anything you don't want, then Download & build crate.")
         if failed:
-            msg += f" {failed} failed (see STATUS)."
-        self.status.setText(msg)
-        self.open_btn.setEnabled(True)
-        self.pill.show()
-        self.ov.refresh_crates()
+            parts.append(f"{failed} couldn't be downloaded (see STATUS).")
+        if unsure:
+            parts.append(f"{unsure} marked ⚠: if one is the wrong song, pick another upload and it's replaced.")
+        self.status.setText(" ".join(parts) + (f"\n{self._note}" if self._note else ""))
+        if ok:
+            self.ov.refresh_crates()
 
-    def stop(self):
-        for w in [self._identify, self._build, *self._matchers]:
+    def stop(self, quiet: bool = False):
+        for w in [self._identify, *self._matchers]:
             if w and w.isRunning():
                 w.cancel()
-        self.status.setText("Stopping…")
+        if self._downloader:
+            self._downloader.cancel()
+            self._downloader = None
+        self._matchers = []
+        self._identifying = False
+        for r, v in list(self._dl.items()):
+            if v in ("queued", "loading"):
+                self._dl[r] = "error"
+                self._set_status(r, "stopped", "error")
+        if not quiet:
+            self.status.setText("Stopped. Tracks already in the crate stay there.")
+            self._set_running(False)
 
 
 # ---------------------------------------------------------------- Crates page

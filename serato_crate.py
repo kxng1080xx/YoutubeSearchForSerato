@@ -154,7 +154,7 @@ def ordered_tracks(folder: Path, recursive: bool = True) -> List[Path]:
     files = [p for p in (folder.rglob("*") if recursive else folder.iterdir())
              if p.is_file() and p.suffix.lower() in AUDIO_EXTS]
     if files and all(_NUMBERED.match(p.name) for p in files):
-        return sorted(files, key=lambda p: p.name.lower())
+        return sorted(files, key=lambda p: (int(p.name.split(" ", 1)[0]), p.name.lower()))
     return sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)
 
 

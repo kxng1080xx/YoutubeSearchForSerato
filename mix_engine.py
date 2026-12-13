@@ -35,9 +35,10 @@ Progress = Optional[Callable[..., None]]
 
 MIN_TRACKS = 3          # fewer parsed lines than this is not a tracklist
 # Shazam rate-limits bursts, so clips go one at a time with a gap between them.
-SHAZAM_STEP = 30        # seconds of mix between clips (songs in a mix play longer than this)
+SHAZAM_STEP = 30        # seconds of mix to the next clip when nothing was recognised
+SHAZAM_SKIP = 60        # ... and after a song was recognised: no need to hear it again
 SHAZAM_CLIP = 12        # seconds per clip
-SHAZAM_GAP = 1.5        # seconds to wait between requests
+SHAZAM_GAP = 2.5        # seconds to wait between requests
 SHAZAM_TIMEOUT = 20     # seconds before giving up on one request
 SHAZAM_PAUSE = 60       # seconds to back off when Shazam says "rate limited"
 SHAZAM_MAX_PAUSES = 5
@@ -154,6 +155,47 @@ def _from_comments(url: str, progress: Progress) -> List[Dict]:
     return best
 
 
+_NOISE = re.compile(r"\s*[\(\[](?:album version|explicit|clean|remaster(?:ed)?(?: \d{4})?|\d{4} remaster(?:ed)?)[\)\]]", re.I)
+
+
+def youtube_music_section(video_id: str) -> List[Dict]:
+    """
+    The "Music" list YouTube shows under a video: the songs its copyright system
+    recognised in it, each with the official track's video id. Free and instant,
+    but it only lists what YouTube detected, often a part of the mix.
+    """
+    import json
+    import requests
+    try:
+        html = requests.get(f"https://www.youtube.com/watch?v={video_id}",
+                            headers={"User-Agent": "Mozilla/5.0", "Accept-Language": "en-US"},
+                            cookies={"CONSENT": "YES+1"}, timeout=30).text
+        m = re.search(r"var ytInitialData = (\{.*?\});</script>", html, re.S)
+        data = json.loads(m.group(1)) if m else {}
+    except Exception:
+        return []
+
+    songs: List[Dict] = []
+
+    def walk(o):
+        if isinstance(o, dict):
+            v = o.get("videoAttributeViewModel")
+            if isinstance(v, dict):
+                text = lambda x: (x.get("content") if isinstance(x, dict) else x) or ""
+                vid = (((v.get("onTap") or {}).get("innertubeCommand") or {}).get("watchEndpoint") or {}).get("videoId", "")
+                title, artist = _NOISE.sub("", text(v.get("title"))).strip(), text(v.get("subtitle")).strip()
+                if title and not any(x["title"] == title and x["artist"] == artist for x in songs):
+                    songs.append({"start": None, "artist": artist, "title": title, "video_id": vid})
+            for x in o.values():
+                walk(x)
+        elif isinstance(o, list):
+            for x in o:
+                walk(x)
+
+    walk(data)
+    return songs
+
+
 def fetch_mix_info(url: str) -> Dict:
     opts = {"quiet": True, "no_warnings": True, **_ONE_VIDEO, "skip_download": True, "ignore_no_formats_error": True}
     with yt_dlp.YoutubeDL(opts) as ydl:
@@ -218,14 +260,23 @@ def shazam_identify(
     duration: int,
     progress: Progress = None,
     cancelled: Callable[[], bool] = lambda: False,
-) -> List[Dict]:
-    """Download the mix audio and recognise the tracks in it."""
+    on_track: Optional[Callable[[Dict], None]] = None,
+) -> tuple:
+    """Download the mix audio and recognise the tracks in it: (tracks, note)."""
     tmp = Path(tempfile.mkdtemp(prefix="mixid_"))
     try:
         audio = _download_mix_audio(url, tmp, progress, cancelled)
-        return recognize_audio(audio, duration, progress, cancelled)
+        return recognize_audio(audio, duration, progress, cancelled, on_track)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _is_blend(artist: str, title: str) -> bool:
+    """Shazam sometimes matches another DJ's medley ("DJ X - Song A, Song B"): not a real song."""
+    t = title.lower()
+    if re.search(r"\b(medley|mashup|mash-up|megamix|mega mix|blend|mixtape|nonstop|non-stop)\b", t):
+        return True
+    return artist.lower().startswith("dj ") and bool(re.search(r",|\s/\s|\sx\s|\s\+\s", title))
 
 
 def recognize_audio(
@@ -233,14 +284,21 @@ def recognize_audio(
     duration: int,
     progress: Progress = None,
     cancelled: Callable[[], bool] = lambda: False,
-) -> List[Dict]:
-    """Recognise the tracks in a mix file by sending Shazam a clip every SHAZAM_STEP seconds."""
+    on_track: Optional[Callable[[Dict], None]] = None,
+) -> tuple:
+    """
+    `on_track` is called with each new track the moment it is first heard, in mix order.
+    Recognise the tracks in a mix file with Shazam: a clip every SHAZAM_STEP seconds,
+    SHAZAM_SKIP after a song was recognised. Returns (tracks, note); note is set when
+    Shazam stopped answering partway and the list is incomplete.
+    """
     from shazamio import Shazam  # imported here: optional, and slow to import
 
     if not duration:
         duration = 3600
-    offsets = list(range(min(15, max(0, duration - SHAZAM_CLIP)), max(1, duration - SHAZAM_CLIP), SHAZAM_STEP))
+    first, last = min(15, max(0, duration - SHAZAM_CLIP)), max(1, duration - SHAZAM_CLIP)
     hits: Dict[int, Dict] = {}
+    stopped_at: List[int] = []
 
     def shazam_client():
         # No hidden retries: a rate limit must come back to us at once, not hang.
@@ -253,46 +311,56 @@ def recognize_audio(
 
     async def run_all():
         shazam = shazam_client()
-        pauses = 0
-        for i, offset in enumerate(offsets):
-            if cancelled():
-                return
+        pauses, clips, offset, gap = 0, 0, first, SHAZAM_GAP
+        while offset < last and not cancelled():
+            clips += 1
+            hit = None
             try:
                 wav = await asyncio.to_thread(_clip_wav, audio, offset, SHAZAM_CLIP)
             except Exception:
-                continue
-            while not cancelled():
+                wav = b""
+            while wav and not cancelled():
                 try:
                     r = await asyncio.wait_for(shazam.recognize(wav), SHAZAM_TIMEOUT)
                     t = (r or {}).get("track")
+                    if t and _is_blend(t.get("subtitle") or "", t.get("title") or ""):
+                        t = None  # another DJ's blend: listen again a bit later instead
                     if t:
-                        hits[offset] = {"key": t.get("key") or t.get("title"),
-                                        "artist": t.get("subtitle") or "", "title": t.get("title") or ""}
+                        key = t.get("key") or t.get("title")
+                        new = key not in {h["key"] for h in hits.values()}
+                        hit = hits[offset] = {"key": key,
+                                              "artist": t.get("subtitle") or "", "title": t.get("title") or ""}
+                        if new and on_track:
+                            on_track({"start": offset, "artist": hit["artist"], "title": hit["title"]})
                     break
                 except Exception as e:
                     if "ratelimit" not in type(e).__name__.lower() and "rate limit" not in str(e).lower():
                         break  # a bad clip or a network blip: skip it
                     pauses += 1
+                    gap = min(gap + 5, 20)  # Shazam's limit is tight: space the next clips out more
                     if pauses > SHAZAM_MAX_PAUSES:
-                        raise RuntimeError("Shazam is refusing requests right now (rate limited). Try again later.")
+                        stopped_at.append(offset)  # keep what we have instead of losing it all
+                        return
                     for left in range(SHAZAM_PAUSE, 0, -1):
                         if cancelled():
                             return
                         if progress:
                             progress(f"Shazam asked us to slow down. Waiting {left}s, then carrying on "
-                                     f"from {_clock(offset)} in the mix…", i / len(offsets))
+                                     f"from {_clock(offset)} in the mix…", offset / duration)
                         await asyncio.sleep(1)
             if progress:
                 found = len({h["key"] for h in hits.values()})
-                progress(f"Listening with Shazam: clip {i + 1} of {len(offsets)} "
-                         f"({_clock(offset)} of {_clock(duration)} into the mix). "
-                         f"{found} track{'s' if found != 1 else ''} recognised so far…",
-                         (i + 1) / len(offsets))
-            await asyncio.sleep(SHAZAM_GAP)
+                progress(f"Listening with Shazam at {_clock(offset)} of {_clock(duration)} (clip {clips}). "
+                         f"{found} track{'s' if found != 1 else ''} recognised so far…", offset / duration)
+            # Heard a song: jump past most of it. Heard nothing (a blend, or unknown): look again soon.
+            offset += SHAZAM_SKIP if hit else SHAZAM_STEP
+            await asyncio.sleep(gap)
 
     asyncio.run(run_all())
     if cancelled():
         raise RuntimeError("Cancelled")
+    note = (f"Shazam stopped answering at {_clock(stopped_at[0])}, so songs after that are missing. "
+            f"Try again in an hour to find the rest.") if stopped_at else ""
 
     # Keep each track once, at the first time it was heard.
     tracks, seen = [], set()
@@ -302,7 +370,7 @@ def recognize_audio(
             continue
         seen.add(h["key"])
         tracks.append({"start": offset, "artist": h["artist"], "title": h["title"]})
-    return tracks
+    return tracks, note
 
 
 def _clock(seconds: int) -> str:
@@ -316,19 +384,27 @@ def identify_mix(
     force_shazam: bool = False,
     progress: Progress = None,
     cancelled: Callable[[], bool] = lambda: False,
+    on_track: Optional[Callable[[Dict], None]] = None,
+    on_info: Optional[Callable[[Dict], None]] = None,
 ) -> Dict:
     """
-    Returns {"info": mix info, "source": where the tracks came from, "tracks": [...]}.
-    Tracks are in mix order: {"start", "artist", "title"}.
+    Returns {"info": mix info, "source": where the tracks came from, "tracks": [...], "note"}.
+    Tracks are in mix order: {"start", "artist", "title"} (+ "video_id" when YouTube named
+    the official track). `on_track` gets each track as soon as it is known, in mix order, so
+    matching and downloading can start while Shazam is still listening; `on_info` gets the
+    mix's title and length as soon as they are read.
     """
     if progress:
         progress("Reading the mix: asking YouTube for its title, length, chapters and description. "
                  "This usually takes 5–10 seconds…")
     info = fetch_mix_info(url)
+    if on_info:
+        on_info(info)
     tracks, source = [], ""
     if progress:
         length = f", {_clock(info['duration'])} long" if info["duration"] else ""
         progress(f"Got “{info['title']}”{length}. Looking for a tracklist in its chapters and description…")
+    note = ""
     if not force_shazam:
         tracks = _from_chapters(info["chapters"])
         source = "chapters"
@@ -336,11 +412,46 @@ def identify_mix(
             tracks, source = parse_tracklist(info["description"]), "description"
         if not tracks and not cancelled():
             tracks, source = _from_comments(info["url"], progress), "comments"
-    if not tracks and not cancelled():
-        tracks, source = shazam_identify(info["url"], info["duration"], progress, cancelled), "Shazam"
-    if any(t.get("start") is not None for t in tracks):
-        tracks.sort(key=lambda t: t["start"] if t.get("start") is not None else 10 ** 9)
-    return {"info": info, "source": source, "tracks": tracks}
+    listed: List[Dict] = []
+    if not tracks and not cancelled() and info["id"]:
+        if progress:
+            progress("No written tracklist. Checking the songs YouTube itself recognised in this mix…")
+        listed = youtube_music_section(info["id"])
+        if len(listed) >= MIN_TRACKS and not force_shazam:
+            tracks, source = listed, "youtube"
+            note = (f"YouTube recognised {len(listed)} songs in this mix, listed in the order YouTube shows "
+                    f"them. The mix may have more: tick “Listen with Shazam” to find the rest and their "
+                    f"exact order.")
+    if tracks:
+        if any(t.get("start") is not None for t in tracks):
+            tracks.sort(key=lambda t: t["start"] if t.get("start") is not None else 10 ** 9)
+        for t in tracks:
+            if source == "youtube":
+                t["fixed"] = True  # already "Artist - Title"; only hand-written tracklists get flipped
+            if on_track:
+                on_track(t)
+    elif not cancelled():
+        emitted: List[Dict] = []
+
+        def heard(t: Dict):
+            emitted.append(t)
+            t["fixed"] = True
+            same = next((s for s in listed if _coverage(_words(s["title"]), _words(t["title"])) >= 0.75), None)
+            if same:
+                t["video_id"] = same["video_id"]  # YouTube named the official track for this one
+            if on_track:
+                on_track(t)
+
+        _, note = shazam_identify(info["url"], info["duration"], progress, cancelled, heard)
+        tracks, source = emitted, "Shazam"
+        # Songs YouTube listed that Shazam never heard go at the end (their place in the mix is unknown).
+        for song in listed:
+            if not any(t.get("video_id") == song["video_id"] for t in emitted):
+                extra = dict(song, fixed=True)
+                tracks.append(extra)
+                if on_track:
+                    on_track(extra)
+    return {"info": info, "source": source, "tracks": tracks, "note": note}
 
 
 # ---------------------------------------------------------------- matching
@@ -452,7 +563,8 @@ def match_track(artist: str, title: str, base_dir: Optional[Path] = None, limit:
 
 def crate_name_for(mix_title: str) -> str:
     """'Fred again.. | Boiler Room: London' -> 'Fred again - Boiler Room London'"""
-    name = re.sub(r"\s*[|:]\s*", " - ", mix_title or "Mix")
+    name = re.split(r"\s+(?:ft\.?|feat\.?|featuring)\s+", mix_title or "Mix", maxsplit=1, flags=re.I)[0]
+    name = re.sub(r"\s*[|:]\s*", " - ", name)
     name = re.sub(r"[<>\"/\\?*%\x00-\x1f]", "", name)
     name = re.sub(r"(\s*-\s*)+", " - ", name).strip(" -.")
     return name[:70] or "Mix"
