@@ -3,11 +3,13 @@ Full window: Search, Mix → Crate, Crates and Settings in one place.
 The compact always-on-top bar (app.Overlay) is the other mode; both share settings.
 """
 
+import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QHeaderView,
+    QProgressBar,
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -133,7 +135,7 @@ class SearchPage(SearchMixin, QWidget):
 # ---------------------------------------------------------------- Mix → Crate
 
 class IdentifyWorker(QThread):
-    status = pyqtSignal(str)
+    status = pyqtSignal(str, float)  # message, fraction 0..1 or -1 when unknown
     done = pyqtSignal(dict)
     failed = pyqtSignal(str)
 
@@ -146,7 +148,10 @@ class IdentifyWorker(QThread):
 
     def run(self):
         try:
-            self.done.emit(me.identify_mix(self.url, self.force_shazam, self.status.emit, lambda: self._cancel))
+            self.done.emit(me.identify_mix(
+                self.url, self.force_shazam,
+                lambda msg, frac=None: self.status.emit(msg, -1.0 if frac is None else frac),
+                lambda: self._cancel))
         except Exception as e:
             self.failed.emit(str(e))
 
@@ -286,6 +291,15 @@ class MixPage(QWidget):
         self.status.setMinimumHeight(36)
         lay.addWidget(self.status)
 
+        self.bar = QProgressBar()
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(6)
+        self.bar.setStyleSheet(
+            "QProgressBar { background: #1B1E26; border: none; border-radius: 3px; }"
+            "QProgressBar::chunk { background: #FF0033; border-radius: 3px; }")
+        self.bar.hide()
+        lay.addWidget(self.bar)
+
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(["", "TIME", "TRACK  (double-click to fix, or paste a YouTube link)", "YOUTUBE MATCH", "STATUS"])
         self.table.verticalHeader().setVisible(False)
@@ -340,11 +354,26 @@ class MixPage(QWidget):
         combo.setEnabled(False)
         self.table.setCellWidget(row, COL_MATCH, combo)
 
+    def _progress(self, frac: float):
+        """frac 0..1 fills the bar; a negative value shows a moving "working…" bar."""
+        self.bar.show()
+        if frac < 0:
+            self.bar.setRange(0, 0)
+        else:
+            self.bar.setRange(0, 1000)
+            self.bar.setValue(int(min(1.0, frac) * 1000))
+
+    def _on_identify_status(self, msg: str, frac: float):
+        self.status.setText(msg)
+        self._progress(frac)
+
     def _busy(self, busy: bool):
         self.find_btn.setEnabled(not busy)
         self.stop_btn.setVisible(busy)
         self.url.setEnabled(not busy)
         self.build_btn.setEnabled(not busy and bool(self.tracks))
+        if not busy:
+            self.bar.hide()
 
     # ---- step 1: identify
     def find_tracks(self):
@@ -358,8 +387,9 @@ class MixPage(QWidget):
         self.open_btn.setEnabled(False)
         self._busy(True)
         self.status.setText("Reading the mix…")
+        self._progress(-1)
         w = IdentifyWorker(url, self.chk_shazam.isChecked())
-        w.status.connect(self.status.setText)
+        w.status.connect(self._on_identify_status)
         w.done.connect(self.on_identified)
         w.failed.connect(self.on_identify_failed)
         self._identify = w
@@ -388,6 +418,7 @@ class MixPage(QWidget):
         source = {"chapters": "the video's chapters", "description": "the tracklist in the description",
                   "comments": "a tracklist in the comments", "Shazam": "Shazam"}[result["source"]]
         self.status.setText(f"Found {len(tracks)} tracks from {source}. Finding the official audio for each on YouTube…")
+        self._progress(0)
 
         self.table.setColumnHidden(COL_TIME, all(t.get("start") is None for t in tracks))
         self._filling = True
@@ -445,6 +476,8 @@ class MixPage(QWidget):
 
     def on_matched(self, row: int, cands: List[Dict]):
         self.cands[row] = cands
+        if self.table.rowCount():
+            self._progress(len(self.cands) / self.table.rowCount())
         combo = QComboBox()
         self.table.setCellWidget(row, COL_MATCH, combo)
         if not cands:
@@ -502,11 +535,23 @@ class MixPage(QWidget):
         self.crate_name.setProperty("auto", False)
         self._busy(True)
         self.status.setText(f"Downloading {len(jobs)} tracks into the crate “{crate}”…")
+        self._build_pct = {job[0]: 0.0 for job in jobs}
+        self._progress(0)
         w = BuildWorker(jobs, crate, self.ov.audio_format(), self.ov.base_dir(), self.ov.dj_target())
-        w.row_status.connect(self._set_status)
+        w.row_status.connect(self._on_build_status)
         w.done.connect(self.on_built)
         self._build = w
         w.start()
+
+    def _on_build_status(self, row: int, text: str, state: str):
+        self._set_status(row, text, state)
+        if state == "loading":
+            m = re.match(r"(\d+)%", text)
+            pct = float(m.group(1)) if m else 0.0
+        else:
+            pct = 100.0  # finished, or failed: either way this track is done
+        self._build_pct[row] = pct
+        self._progress(sum(self._build_pct.values()) / (100.0 * len(self._build_pct)))
 
     def on_built(self, ok: int, failed: int, folder: str):
         self._busy(False)

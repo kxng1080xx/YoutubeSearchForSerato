@@ -30,7 +30,8 @@ from yt_engine import FFMPEG_EXE, search_youtube
 # at may not exist inside a frozen .app.
 os.environ.setdefault("SSL_CERT_FILE", certifi.where())
 
-Progress = Optional[Callable[[str], None]]
+# progress(message, fraction): fraction 0..1 for the current step, or None when unknown
+Progress = Optional[Callable[..., None]]
 
 MIN_TRACKS = 3          # fewer parsed lines than this is not a tracklist
 # Shazam rate-limits bursts, so clips go one at a time with a gap between them.
@@ -172,7 +173,7 @@ def _download_mix_audio(url: str, folder: Path, progress: Progress, cancelled: C
         if progress and d.get("status") == "downloading":
             total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
             pct = (d.get("downloaded_bytes") or 0) / total * 100 if total else 0
-            progress(f"Downloading the mix audio to listen to it… {pct:.0f}%")
+            progress(f"Downloading the mix audio to listen to it… {pct:.0f}%", pct / 100)
 
     opts = {
         # The same stream normal downloads use; YouTube refuses some low-bitrate ones (403).
@@ -270,11 +271,12 @@ def recognize_audio(
                         if cancelled():
                             return
                         if progress:
-                            progress(f"Shazam asked us to slow down… waiting {left}s, then carrying on")
+                            progress(f"Shazam asked us to slow down… waiting {left}s, then carrying on", i / len(offsets))
                         await asyncio.sleep(1)
             if progress:
                 found = len({h["key"] for h in hits.values()})
-                progress(f"Listening with Shazam… {i + 1}/{len(offsets)} clips, {found} tracks so far")
+                progress(f"Listening with Shazam… {i + 1}/{len(offsets)} clips, {found} tracks so far",
+                         (i + 1) / len(offsets))
             await asyncio.sleep(SHAZAM_GAP)
 
     asyncio.run(run_all())
