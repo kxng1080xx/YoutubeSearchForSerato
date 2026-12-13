@@ -41,6 +41,7 @@ jobs:
             --icon serato_youtube.ico \
             --osx-bundle-identifier com.seratoyoutube.overlay \
             --collect-data imageio_ffmpeg \
+            --collect-all shazamio --collect-all shazamio_core \
             app.py
 
       - name: Check architecture

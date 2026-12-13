@@ -4,13 +4,16 @@ Compact always-on-top PyQt6 overlay: search YouTube, click to download tagged
 audio into `~/Music/YouTube`, drag the row onto a Serato / VirtualDJ deck.
 Downloads are written into a Serato `YouTube` crate in `~/Music/_Serato_/Subcrates`.
 
-Last updated: 2026-10-31
+Last updated: 2026-12-13
 
 ## Layout
 
 | File | What it does |
 |---|---|
-| `app.py` | UI (overlay, results list, settings drawer, tray), workers, platform glue |
+| `app.py` | Compact bar (Overlay), tray, mode switching, Windows single-instance glue, `main()` |
+| `main_window.py` | Full window: Search, Mix → Crate, Crates, Settings pages and their workers |
+| `ui_common.py` | Shared helpers, workers, result rows, `SearchMixin` (search/download/drag logic) |
+| `mix_engine.py` | Mix → Crate: tracklist parsing, Shazam recognition, YouTube matching/scoring |
 | `yt_engine.py` | yt-dlp search / download, "what to play next" suggestions |
 | `serato_crate.py` | Music/Serato folders, `.crate` writer, audio tagging (mutagen) |
 | `SeratoYouTube.spec` | PyInstaller spec for the Windows one-file exe |
@@ -57,7 +60,33 @@ Last updated: 2026-10-31
 5. Moved the project from `C:\Users\Leon\.gemini\antigravity\scratch\serato-youtube`
    to `D:\Vs Code Projects\SeratoYoutube`.
 
+## Done (2026-12-13)
+
+1. **Full app + compact mode.** `ui_mode` setting (full / compact); ⤢ / ⤡ switch.
+   `dj_target` setting (serato / vdj / both) picks the refocus app and whether mix crates get a VirtualDJ playlist.
+2. **Mix → Crate** (`mix_engine.py`, `MixPage`). Tracklist from chapters → description →
+   top 60 comments (pinned / uploader first) → Shazam. Matching scores "(Official Audio)",
+   "- Topic", the artist's own channel; penalises live/remix/sped up/etc. Tries both
+   "Artist - Song" and "Song - Artist" and flips a whole mix that is written reversed.
+   Files `NN - Artist - Title`, `trkn`/`TRCK` tags; `ordered_tracks()` keeps numbered
+   crates in name order (others newest first). Download falls back to the next match
+   (age-restricted uploads fail).
+3. **Python 3.12** via uv (`~/.local/bin/uv`, Python in `~/.local/share/uv`). The system
+   Python 3.9 can only run yt-dlp 2025.10.14, whose downloads YouTube now rejects.
+   `.venv` is 3.12: `uv venv --python 3.12 .venv && uv pip install -r requirements.txt pillow`.
+4. Mac build: `pyinstaller --specpath build ... --collect-all shazamio --collect-all shazamio_core app.py`
+   (see the workflow), DMG via `hdiutil create -srcfolder` with an Applications link.
+
+Tested: tracklist mix (24 tracks) → matched, 4 downloaded into an ordered crate, Serato
+crate order + tags + VirtualDJ m3u checked. Shazam recognised a single clip correctly.
+
 ## Not yet verified / next steps
+
+- [ ] Full Shazam run on a tracklist-less mix: the first test (3 parallel requests + hidden
+      retries) got this IP rate-limited by Shazam. Now sequential with a 1.5s gap and a
+      60s back-off; re-test once the limit has lifted.
+- [ ] Qt here can't list its plugins dir from the terminal sandbox: for scripted UI tests,
+      copy `.venv/.../PyQt6/Qt6/plugins/platforms` elsewhere and set `QT_QPA_PLATFORM_PLUGIN_PATH`.
 
 - [ ] Run the macOS build on a real Intel Mac (first launch: right-click → Open,
       or `xattr -cr`). Check drag-to-deck into Serato and that the crate shows up.

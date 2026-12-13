@@ -132,11 +132,14 @@ def download_youtube_track(
     target_crate: str = "YouTube",
     audio_format: str = "m4a",
     base_dir: Optional[Path] = None,
+    file_stem: Optional[str] = None,
+    track_number: Optional[int] = None,
 ) -> Path:
     """
     Download a YouTube track in maximum quality (320kbps M4A/MP3 or lossless FLAC/WAV)
     into the selected crate folder, write clean Artist / Title / Album / Cover Art tags,
     and sync the Serato .crate files.
+    `file_stem` / `track_number` name and number a track in a mix crate ("03 - Artist - Title").
     """
     codec = (audio_format or "m4a").lower()
     if codec not in ("m4a", "mp3", "flac", "wav"):
@@ -152,7 +155,7 @@ def download_youtube_track(
 
     crate_label = (target_crate or "YouTube").strip() or "YouTube"
     out_dir = get_crate_folder(crate_label, base_dir=base_dir)
-    safe_base = sanitize_filename(f"{artist} - {clean_title}")
+    safe_base = sanitize_filename(file_stem or f"{artist} - {clean_title}")
     final_file = out_dir / f"{safe_base}.{codec}"
 
     subcrate_arg = None if crate_label.lower() == "youtube" else crate_label
@@ -161,6 +164,17 @@ def download_youtube_track(
         if progress_callback:
             progress_callback(100.0, "Ready")
         sync_youtube_crate("YouTube", subfolder=subcrate_arg, base_dir=base_dir)
+        return final_file
+
+    # Already downloaded somewhere else in the library: copy it instead of fetching again.
+    existing = get_existing_video_map(base_dir).get(vid) if vid else None
+    if existing and Path(existing).exists() and Path(existing).suffix.lower() == f".{codec}":
+        shutil.copy2(existing, final_file)
+        tag_audio_file(final_file, artist=artist, title=clean_title, album=crate_label,
+                       video_id=vid, track_number=track_number)
+        sync_youtube_crate("YouTube", subfolder=subcrate_arg, base_dir=base_dir)
+        if progress_callback:
+            progress_callback(100.0, "Ready")
         return final_file
 
     temp_template = str(out_dir / f"{safe_base}.%(ext)s")
@@ -234,6 +248,7 @@ def download_youtube_track(
         album=crate_label,
         video_id=vid,
         cover_bytes=cover_bytes,
+        track_number=track_number,
     )
 
     sync_youtube_crate("YouTube", subfolder=subcrate_arg, base_dir=base_dir)

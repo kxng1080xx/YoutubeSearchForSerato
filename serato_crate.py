@@ -2,10 +2,11 @@ import os
 import re
 import struct
 import sys
+import threading
 from pathlib import Path
 from typing import Dict, List, Optional
 from mutagen.flac import FLAC, Picture
-from mutagen.id3 import APIC, ID3, TALB, TCON, TIT2, TPE1, TPE2, COMM, ID3NoHeaderError
+from mutagen.id3 import APIC, ID3, TALB, TCON, TIT2, TPE1, TPE2, TRCK, COMM, ID3NoHeaderError
 from mutagen.mp4 import MP4, MP4Cover
 
 
@@ -140,6 +141,23 @@ def build_crate_bytes(track_paths: List[Path]) -> bytes:
     return b"".join(chunks)
 
 
+AUDIO_EXTS = {".m4a", ".mp3", ".wav", ".aiff", ".flac", ".aac", ".ogg"}
+_NUMBERED = re.compile(r"^\d{2,3} - ")
+_crate_lock = threading.Lock()
+
+
+def ordered_tracks(folder: Path, recursive: bool = True) -> List[Path]:
+    """
+    Audio files in crate order. A mix crate (every file starts "01 - ", "02 - "…)
+    keeps the mix order; any other crate lists the newest download first.
+    """
+    files = [p for p in (folder.rglob("*") if recursive else folder.iterdir())
+             if p.is_file() and p.suffix.lower() in AUDIO_EXTS]
+    if files and all(_NUMBERED.match(p.name) for p in files):
+        return sorted(files, key=lambda p: p.name.lower())
+    return sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)
+
+
 def sync_youtube_crate(
     crate_name: str = "YouTube",
     subfolder: Optional[str] = None,
@@ -149,21 +167,16 @@ def sync_youtube_crate(
     Scan the YouTube folder (and any subcrate folders) and write/update Serato .crate files
     in _Serato_\\Subcrates (both top-level YouTube.crate and YouTube%%Subcrate.crate + Subcrate.crate).
     """
+    with _crate_lock:  # parallel mix downloads all sync the same crate files
+        return _sync_youtube_crate(crate_name, subfolder, base_dir)
+
+
+def _sync_youtube_crate(crate_name: str, subfolder: Optional[str], base_dir: Optional[Path]) -> Path:
     root = ensure_directories(base_dir)
     target_dir = root / subfolder if subfolder else root
     target_dir.mkdir(parents=True, exist_ok=True)
 
-    audio_exts = {".m4a", ".mp3", ".wav", ".aiff", ".flac", ".aac", ".ogg"}
-    tracks = sorted(
-        [
-            p
-            for p in target_dir.rglob("*")
-            if p.is_file() and p.suffix.lower() in audio_exts
-        ],
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-
+    tracks = ordered_tracks(target_dir)
     crate_bytes = build_crate_bytes(tracks)
 
     if subfolder:
@@ -175,7 +188,7 @@ def sync_youtube_crate(
         standalone_file.write_bytes(crate_bytes)
         # Also keep parent YouTube.crate updated with all tracks
         all_tracks = sorted(
-            [p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in audio_exts],
+            [p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in AUDIO_EXTS],
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )
@@ -239,6 +252,7 @@ def tag_audio_file(
     album: str = "YouTube",
     video_id: str = "",
     cover_bytes: Optional[bytes] = None,
+    track_number: Optional[int] = None,
 ) -> None:
     """
     Write clean metadata tags (.m4a, .mp3, .flac) so Serato DJ Pro 4 and VirtualDJ
@@ -259,6 +273,8 @@ def tag_audio_file(
             audio.tags["\xa9grp"] = [album]
             if video_id:
                 audio.tags["\xa9cmt"] = [f"https://youtu.be/{video_id}"]
+            if track_number:
+                audio.tags["trkn"] = [(track_number, 0)]
             if cover_bytes:
                 fmt = (
                     MP4Cover.FORMAT_PNG
@@ -280,6 +296,9 @@ def tag_audio_file(
             tags.add(TPE1(encoding=3, text=[artist]))
             tags.add(TPE2(encoding=3, text=[artist]))
             tags.add(TALB(encoding=3, text=[album]))
+            if track_number:
+                tags.delall("TRCK")
+                tags.add(TRCK(encoding=3, text=[str(track_number)]))
             if video_id:
                 tags.delall("COMM")
                 tags.add(COMM(encoding=3, lang="eng", desc="", text=[f"https://youtu.be/{video_id}"]))
@@ -293,6 +312,8 @@ def tag_audio_file(
             audio["title"] = title
             audio["artist"] = artist
             audio["album"] = album
+            if track_number:
+                audio["tracknumber"] = str(track_number)
             if video_id:
                 audio["comment"] = f"https://youtu.be/{video_id}"
             if cover_bytes:
@@ -363,3 +384,28 @@ def read_local_youtube_tracks(base_dir: Optional[Path] = None) -> List[Dict]:
             }
         )
     return results
+
+
+# ---------------------------------------------------------------- VirtualDJ
+
+def virtualdj_home() -> Path:
+    """VirtualDJ's home folder (Documents/VirtualDJ, or the OneDrive one on Windows)."""
+    for p in (Path.home() / "Documents" / "VirtualDJ", Path.home() / "OneDrive" / "Documents" / "VirtualDJ"):
+        if p.exists():
+            return p
+    return Path.home() / "Documents" / "VirtualDJ"
+
+
+def write_m3u(playlist: Path, tracks: List[Path], titles: Optional[List[str]] = None) -> Path:
+    lines = ["#EXTM3U"]
+    for i, t in enumerate(tracks):
+        lines.append(f"#EXTINF:-1,{titles[i] if titles else t.stem}")
+        lines.append(str(t.resolve()))
+    playlist.parent.mkdir(parents=True, exist_ok=True)
+    playlist.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return playlist
+
+
+def write_virtualdj_playlist(name: str, tracks: List[Path]) -> Path:
+    """An ordered playlist in VirtualDJ's Playlists folder (shown under Lists & Advice)."""
+    return write_m3u(virtualdj_home() / "Playlists" / f"{sanitize_crate_name(name)}.m3u", tracks)

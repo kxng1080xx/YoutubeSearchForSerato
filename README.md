@@ -5,6 +5,36 @@ download it as tagged audio into `~/Music/YouTube`, then drag it onto a
 Serato or VirtualDJ deck. Downloads are added to a `YouTube` crate in
 `~/Music/_Serato_/Subcrates`.
 
+## Full app and compact bar
+
+The app opens as a full window with **Search**, **Mix → Crate**, **Crates** and
+**Settings**. **⤡ Compact bar** switches to the small always-on-top search bar
+that sits over Serato or VirtualDJ; **⤢** on the bar switches back. In
+Settings, pick your DJ software: Serato, VirtualDJ or both.
+
+## Mix → Crate
+
+Paste a DJ mix (YouTube, SoundCloud or Mixcloud link) and the app rebuilds it
+as a crate:
+
+1. It finds the tracks, in order: from the video's chapters, the tracklist in
+   the description, or a tracklist in the comments. If there is none, it
+   downloads the mix audio and identifies a clip every 30 seconds with Shazam.
+2. For each track it searches YouTube and picks the studio version: "(Official
+   Audio)" uploads and "Artist - Topic" channels first, never live versions,
+   remixes or sped-up edits unless the tracklist says so. Uncertain matches
+   are marked ⚠; pick another upload from the list or double-click the
+   track to fix its name (or paste a YouTube link).
+3. **Download & build crate** saves them as `01 - Artist - Title`,
+   `02 - …` with track numbers in the tags, into a crate named after the mix.
+   Serato lists the crate in mix order; VirtualDJ gets an ordered playlist
+   (Lists & Advice → Playlists). If an upload is age-restricted or removed,
+   the next best one is used.
+
+Shazam recognition uses the unofficial `shazamio` library. Shazam rate-limits
+heavy use: the app sends one clip at a time and waits a minute when asked to
+slow down.
+
 ## What to play next (Next ▸)
 
 When you drop a track onto a deck, the list switches to what to play next and the bar shows `next after: <track>`. **Next ▸** does the same on demand (for the highlighted result if you have not dragged one yet):

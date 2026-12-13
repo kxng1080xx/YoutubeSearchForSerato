@@ -6,3 +6,4 @@ dist/
 # Downloaded music and generated crates stay local.
 YouTube/
 Subcrates/
+.DS_Store

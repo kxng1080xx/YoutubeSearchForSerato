@@ -1,0 +1,475 @@
+"""
+Mix → Crate: work out which tracks a DJ mix plays, in order, and find a clean
+studio version of each on YouTube.
+
+1. Tracklist written by people: the video's chapters, its description, or a
+   pinned / top comment (lines like "12:34 Artist - Title").
+2. No tracklist: download the mix audio, cut a short clip every few seconds and ask
+   Shazam (via the unofficial `shazamio` library) what each clip is.
+3. For each track, search YouTube and prefer "(Official Audio)" uploads and
+   auto-generated "Artist - Topic" channels over videos, live versions, remixes
+   and sped-up edits.
+"""
+
+import asyncio
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from typing import Callable, Dict, List, Optional
+
+import certifi
+import yt_dlp
+
+from yt_engine import FFMPEG_EXE, search_youtube
+
+# aiohttp (used by shazamio) needs a CA bundle; the one macOS's Python points
+# at may not exist inside a frozen .app.
+os.environ.setdefault("SSL_CERT_FILE", certifi.where())
+
+Progress = Optional[Callable[[str], None]]
+
+MIN_TRACKS = 3          # fewer parsed lines than this is not a tracklist
+# Shazam rate-limits bursts, so clips go one at a time with a gap between them.
+SHAZAM_STEP = 30        # seconds of mix between clips (songs in a mix play longer than this)
+SHAZAM_CLIP = 12        # seconds per clip
+SHAZAM_GAP = 1.5        # seconds to wait between requests
+SHAZAM_TIMEOUT = 20     # seconds before giving up on one request
+SHAZAM_PAUSE = 60       # seconds to back off when Shazam says "rate limited"
+SHAZAM_MAX_PAUSES = 5
+
+# ---------------------------------------------------------------- tracklists
+
+_TS = r"(?<![\d:])(?:\d{1,2}:)?\d{1,2}:\d{2}(?![\d:])"
+_SEP = re.compile(r"\s+[-–—~]\s+|\s*[–—]\s*")
+_NUMBERING = re.compile(r"^\(?#?\d{1,3}\s*[\.\):\]]\s*|^#?\d{1,3}\s*[|]\s*|^#\d{1,3}\s+")
+_UNKNOWN = {"id", "unknown", "?", "??", "???", "tba", "tbc", "unreleased", "id id"}
+# Bracketed text worth keeping in a title; anything else in [] is usually a label.
+_KEEP_BRACKETS = re.compile(r"remix|mix|edit|vip|dub|bootleg|flip|rework|version|refix|instrumental|acapella", re.I)
+
+
+def _seconds(ts: str) -> int:
+    parts = [int(p) for p in ts.split(":")]
+    while len(parts) < 3:
+        parts.insert(0, 0)
+    h, m, s = parts
+    return h * 3600 + m * 60 + s
+
+
+def parse_track_line(line: str, start: Optional[int] = None) -> Optional[Dict]:
+    """
+    "12:34 Artist - Title [Label]" / "1. Artist – Title (03:10)" / "[1:02:03] A - B"
+    -> {"start": seconds or None, "artist": ..., "title": ...}; None if not a track.
+    `start` is given for chapter titles, which carry their own time.
+    """
+    s = re.sub(r"[\u200b-\u200f\u2060\ufeff]", "", line).strip().strip("•*►▶→▸·").strip()
+    if not s or "http" in s.lower() or "www." in s.lower() or s.startswith(("@", "#")) and not re.match(r"#\d", s):
+        return None
+
+    edges = re.compile(r"^[\s|:\-–—.]+|[\s|:\-–—]+$")
+    for m in re.finditer(r"[\[\(]?\s*(" + _TS + r")\s*[\]\)]?", s):
+        # A timestamp counts at the start of the line (after an optional "01 |")
+        # or at its end, not in the middle of a title.
+        lead = s[: m.start()]
+        if (len(lead) <= 6 and not re.search(r"[^\W\d_]", lead)) or m.end() >= len(s) - 1:
+            start = _seconds(m.group(1))
+            s = edges.sub("", s[: m.start()] + " | " + s[m.end():]).strip()
+            break
+
+    numbered = bool(_NUMBERING.match(s))
+    s = edges.sub("", _NUMBERING.sub("", s, count=1)).strip()
+
+    if start is None and not numbered:
+        return None
+
+    parts = _SEP.split(s, maxsplit=1)
+    if len(parts) == 2:
+        artist, title = parts[0].strip(), parts[1].strip()
+    elif start is not None:
+        artist, title = "", s
+    else:
+        return None
+
+    # Drop a trailing [Label] / {Label}, keep [Remix] style info.
+    title = re.sub(r"\s*[\[{]([^\]}]*)[\]}]\s*$",
+                   lambda m: m.group(0) if _KEEP_BRACKETS.search(m.group(1)) else "", title).strip()
+    title = re.sub(r"\s+\|.*$", "", title).strip()
+    title = re.sub(r"\s*[\(\[]\s*official[^\)\]]*[\)\]]", "", title, flags=re.I).strip()
+
+    if not title or len(title) > 150:
+        return None
+    if title.lower() in _UNKNOWN or (artist.lower() in _UNKNOWN and title.lower() in _UNKNOWN):
+        return None
+    if artist.lower() in _UNKNOWN:
+        artist = ""
+    return {"start": start, "artist": artist, "title": title}
+
+
+def parse_tracklist(text: str) -> List[Dict]:
+    tracks = [t for t in (parse_track_line(l) for l in (text or "").splitlines()) if t]
+    return tracks if len(tracks) >= MIN_TRACKS else []
+
+
+def _from_chapters(chapters: List[Dict]) -> List[Dict]:
+    tracks = []
+    for ch in chapters or []:
+        t = parse_track_line(ch.get("title") or "", start=int(ch.get("start_time") or 0))
+        if t and t["artist"]:
+            tracks.append(t)
+    return tracks if len(tracks) >= MIN_TRACKS else []
+
+
+def _from_comments(url: str, progress: Progress) -> List[Dict]:
+    if progress:
+        progress("Checking the comments for a tracklist…")
+    opts = {
+        "quiet": True, "no_warnings": True, "skip_download": True,
+        "ignore_no_formats_error": True, "getcomments": True,
+        # top comments only, no replies: a tracklist is almost always pinned or near the top
+        "extractor_args": {"youtube": {"max_comments": ["60", "60", "0", "0"], "comment_sort": ["top"]}},
+    }
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False) or {}
+    except Exception:
+        return []
+    best: List[Dict] = []
+    best_rank = (-1, -1)
+    for c in info.get("comments") or []:
+        tracks = parse_tracklist(c.get("text") or "")
+        if not tracks:
+            continue
+        rank = (int(bool(c.get("is_pinned") or c.get("author_is_uploader"))), len(tracks))
+        if rank > best_rank:
+            best, best_rank = tracks, rank
+    return best
+
+
+def fetch_mix_info(url: str) -> Dict:
+    opts = {"quiet": True, "no_warnings": True, "skip_download": True, "ignore_no_formats_error": True}
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False) or {}
+    return {
+        "id": info.get("id") or "",
+        "title": info.get("title") or "Mix",
+        "uploader": info.get("uploader") or info.get("channel") or "",
+        "duration": int(info.get("duration") or 0),
+        "description": info.get("description") or "",
+        "chapters": info.get("chapters") or [],
+        "url": info.get("webpage_url") or url,
+    }
+
+
+# ---------------------------------------------------------------- Shazam
+
+def _download_mix_audio(url: str, folder: Path, progress: Progress, cancelled: Callable[[], bool]) -> Path:
+    def hook(d):
+        if cancelled():
+            raise RuntimeError("Cancelled")
+        if progress and d.get("status") == "downloading":
+            total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+            pct = (d.get("downloaded_bytes") or 0) / total * 100 if total else 0
+            progress(f"Downloading the mix audio to listen to it… {pct:.0f}%")
+
+    opts = {
+        # The same stream normal downloads use; YouTube refuses some low-bitrate ones (403).
+        "format": "bestaudio/best",
+        "outtmpl": str(folder / "mix.%(ext)s"),
+        "quiet": True, "no_warnings": True, "noprogress": True,
+        "concurrent_fragment_downloads": 8,
+        "progress_hooks": [hook],
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        return Path(ydl.prepare_filename(info))
+
+
+def _clip_wav(audio: Path, offset: int, length: int) -> bytes:
+    if not FFMPEG_EXE:
+        raise RuntimeError("ffmpeg not found")
+    # A file, not a pipe: piped WAV has no length in its header and Shazam's decoder rejects it.
+    clip = audio.parent / f"clip_{offset}.wav"
+    subprocess.run(
+        [FFMPEG_EXE, "-v", "error", "-y", "-ss", str(offset), "-t", str(length), "-i", str(audio),
+         "-ac", "1", "-ar", "16000", str(clip)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    try:
+        return clip.read_bytes()
+    finally:
+        clip.unlink(missing_ok=True)
+
+
+def shazam_identify(
+    url: str,
+    duration: int,
+    progress: Progress = None,
+    cancelled: Callable[[], bool] = lambda: False,
+) -> List[Dict]:
+    """Download the mix audio and recognise the tracks in it."""
+    tmp = Path(tempfile.mkdtemp(prefix="mixid_"))
+    try:
+        audio = _download_mix_audio(url, tmp, progress, cancelled)
+        return recognize_audio(audio, duration, progress, cancelled)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def recognize_audio(
+    audio: Path,
+    duration: int,
+    progress: Progress = None,
+    cancelled: Callable[[], bool] = lambda: False,
+) -> List[Dict]:
+    """Recognise the tracks in a mix file by sending Shazam a clip every SHAZAM_STEP seconds."""
+    from shazamio import Shazam  # imported here: optional, and slow to import
+
+    if not duration:
+        duration = 3600
+    offsets = list(range(min(15, max(0, duration - SHAZAM_CLIP)), max(1, duration - SHAZAM_CLIP), SHAZAM_STEP))
+    hits: Dict[int, Dict] = {}
+
+    def shazam_client():
+        # No hidden retries: a rate limit must come back to us at once, not hang.
+        try:
+            from aiohttp_retry import ExponentialRetry
+            from shazamio.client import HTTPClient
+            return Shazam(http_client=HTTPClient(retry_options=ExponentialRetry(attempts=1)))
+        except Exception:
+            return Shazam()
+
+    async def run_all():
+        shazam = shazam_client()
+        pauses = 0
+        for i, offset in enumerate(offsets):
+            if cancelled():
+                return
+            try:
+                wav = await asyncio.to_thread(_clip_wav, audio, offset, SHAZAM_CLIP)
+            except Exception:
+                continue
+            while not cancelled():
+                try:
+                    r = await asyncio.wait_for(shazam.recognize(wav), SHAZAM_TIMEOUT)
+                    t = (r or {}).get("track")
+                    if t:
+                        hits[offset] = {"key": t.get("key") or t.get("title"),
+                                        "artist": t.get("subtitle") or "", "title": t.get("title") or ""}
+                    break
+                except Exception as e:
+                    if "ratelimit" not in type(e).__name__.lower() and "rate limit" not in str(e).lower():
+                        break  # a bad clip or a network blip: skip it
+                    pauses += 1
+                    if pauses > SHAZAM_MAX_PAUSES:
+                        raise RuntimeError("Shazam is refusing requests right now (rate limited). Try again later.")
+                    for left in range(SHAZAM_PAUSE, 0, -1):
+                        if cancelled():
+                            return
+                        if progress:
+                            progress(f"Shazam asked us to slow down… waiting {left}s, then carrying on")
+                        await asyncio.sleep(1)
+            if progress:
+                found = len({h["key"] for h in hits.values()})
+                progress(f"Listening with Shazam… {i + 1}/{len(offsets)} clips, {found} tracks so far")
+            await asyncio.sleep(SHAZAM_GAP)
+
+    asyncio.run(run_all())
+    if cancelled():
+        raise RuntimeError("Cancelled")
+
+    # Keep each track once, at the first time it was heard.
+    tracks, seen = [], set()
+    for offset in sorted(hits):
+        h = hits[offset]
+        if h["key"] in seen:
+            continue
+        seen.add(h["key"])
+        tracks.append({"start": offset, "artist": h["artist"], "title": h["title"]})
+    return tracks
+
+
+def identify_mix(
+    url: str,
+    force_shazam: bool = False,
+    progress: Progress = None,
+    cancelled: Callable[[], bool] = lambda: False,
+) -> Dict:
+    """
+    Returns {"info": mix info, "source": where the tracks came from, "tracks": [...]}.
+    Tracks are in mix order: {"start", "artist", "title"}.
+    """
+    if progress:
+        progress("Reading the mix…")
+    info = fetch_mix_info(url)
+    tracks, source = [], ""
+    if not force_shazam:
+        tracks = _from_chapters(info["chapters"])
+        source = "chapters"
+        if not tracks:
+            tracks, source = parse_tracklist(info["description"]), "description"
+        if not tracks and not cancelled():
+            tracks, source = _from_comments(info["url"], progress), "comments"
+    if not tracks and not cancelled():
+        tracks, source = shazam_identify(info["url"], info["duration"], progress, cancelled), "Shazam"
+    if any(t.get("start") is not None for t in tracks):
+        tracks.sort(key=lambda t: t["start"] if t.get("start") is not None else 10 ** 9)
+    return {"info": info, "source": source, "tracks": tracks}
+
+
+# ---------------------------------------------------------------- matching
+
+_STOP = {"the", "a", "an", "feat", "ft", "featuring", "x", "and", "with", "vs", "&", "official",
+         "audio", "video", "music", "lyrics", "lyric", "hd", "hq", "topic", "vevo", "prod", "by"}
+# Words that mean "not the plain studio version", unless the tracklist asks for them.
+_VARIANTS = {
+    "live": 4, "remix": 3, "sped": 5, "speed": 5, "slowed": 5, "reverb": 5, "nightcore": 6,
+    "cover": 4, "karaoke": 6, "instrumental": 4, "8d": 6, "hour": 6, "loop": 4, "extended": 2,
+    "acapella": 5, "cappella": 5, "boosted": 5, "mashup": 4, "dub": 2, "vip": 2, "edit": 1.5,
+    "reaction": 6, "tutorial": 6, "lesson": 6, "dance": 2, "choreography": 6, "concert": 4,
+    "performance": 3, "session": 2, "teaser": 5, "snippet": 5, "preview": 5,
+}
+
+
+def _words(text: str) -> List[str]:
+    text = re.sub(r"[^\w\s]", " ", (text or "").lower().replace("&", " and "))
+    return text.split()
+
+
+def _coverage(needle: List[str], hay: List[str]) -> float:
+    """Share of the needle's words found in hay. "Sha La La" also covers "Shalalala"."""
+    words = [w for w in needle if w not in _STOP] or needle
+    if not words:
+        return 0.0
+    cov = sum(w in hay for w in words) / len(words)
+    if cov < 1 and len("".join(words)) >= 4 and "".join(words) in "".join(hay):
+        return 1.0
+    return cov
+
+
+def _hay(cand: Dict) -> List[str]:
+    return _words(cand.get("raw_title") or cand.get("title")) + _words(cand.get("uploader"))
+
+
+def score_candidate(artist: str, title: str, cand: Dict) -> float:
+    """How likely `cand` is the studio version. Tracklists can be "Song - Artist", so try both ways."""
+    if not artist:
+        return _score(artist, title, cand)
+    return max(_score(artist, title, cand), _score(title, artist, cand))
+
+
+def _sure(artist: str, title: str, cand: Dict) -> bool:
+    hay = _hay(cand)
+    return _coverage(_words(title), hay) >= 0.75 and (not artist or _coverage(_words(artist), hay) >= 0.5)
+
+
+def _score(artist: str, title: str, cand: Dict) -> float:
+    raw = cand.get("raw_title") or cand.get("title") or ""
+    uploader = cand.get("uploader") or ""
+    hay = _hay(cand)
+    wanted = set(_words(artist) + _words(title))
+
+    title_cov = _coverage(_words(title), hay)
+    artist_cov = _coverage(_words(artist), hay) if artist else 0.5
+    score = 6 * title_cov + 3 * artist_cov
+
+    low = raw.lower()
+    if re.search(r"official\s+audio", low):
+        score += 3
+    if uploader.lower().endswith("- topic"):
+        score += 3          # YouTube Music's auto-generated studio track
+    elif "audio" in low.split():
+        score += 1
+    if re.search(r"official\s+(music\s+)?video|vevo", low + " " + uploader.lower()):
+        score += 1
+    if artist and _coverage(_words(artist), _words(uploader)) >= 0.99:
+        score += 2          # the artist's own channel
+    if "lyric" in low:
+        score -= 0.5
+
+    for word, penalty in _VARIANTS.items():
+        if word in hay and word not in wanted:
+            score -= penalty
+
+    duration = int(cand.get("duration") or 0)
+    if duration and (duration < 60 or duration > 900):
+        score -= 6
+    return score
+
+
+def match_track(artist: str, title: str, base_dir: Optional[Path] = None, limit: int = 6) -> List[Dict]:
+    """
+    Best YouTube uploads for a track, best first. Each candidate gets
+    `score` and `confidence` ("high" / "low").
+    """
+    name = f"{artist} - {title}" if artist else title
+    seen, cands = set(), []
+    for query in (f"{name} official audio", name):
+        try:
+            found = search_youtube(query, max_results=8, base_dir=base_dir)
+        except Exception:
+            found = []
+        for c in found:
+            if c.get("id") and c["id"] not in seen and len(c["id"]) == 11:
+                seen.add(c["id"])
+                c["score"] = score_candidate(artist, title, c)
+                cands.append(c)
+        best = max((c["score"] for c in cands), default=0)
+        if best >= 9:       # title and artist both found, plus an "official audio" style bonus
+            break
+    cands.sort(key=lambda c: -c["score"])
+    for c in cands:
+        sure = _sure(artist, title, c) or (artist and _sure(title, artist, c))
+        c["confidence"] = "high" if sure and c["score"] >= 7 else "low"
+    return cands[:limit]
+
+
+def crate_name_for(mix_title: str) -> str:
+    """'Fred again.. | Boiler Room: London' -> 'Fred again - Boiler Room London'"""
+    name = re.sub(r"\s*[|:]\s*", " - ", mix_title or "Mix")
+    name = re.sub(r"[<>\"/\\?*%\x00-\x1f]", "", name)
+    name = re.sub(r"(\s*-\s*)+", " - ", name).strip(" -.")
+    return name[:70] or "Mix"
+
+
+def swap_vote(track: Dict, cand: Optional[Dict]) -> int:
+    """+1 if the YouTube match shows the tracklist wrote "Song - Artist", -1 if it wrote "Artist - Song", 0 if unclear."""
+    artist, title = track.get("artist") or "", track.get("title") or ""
+    if not (cand and artist):
+        return 0
+    yt_a, yt_t = _words(cand.get("artist")), _words(cand.get("title"))
+    a, t = _words(artist), _words(title)
+    a_as_artist, a_as_title = _coverage(a, yt_a), _coverage(a, yt_t)
+    t_as_artist, t_as_title = _coverage(t, yt_a), _coverage(t, yt_t)
+    if a_as_title > a_as_artist and t_as_artist > t_as_title:
+        return 1
+    if a_as_artist > a_as_title and t_as_title > t_as_artist:
+        return -1
+    if a_as_title > a_as_artist or t_as_artist > t_as_title:
+        return 1 if (a_as_title + t_as_artist) > (a_as_artist + t_as_title) else 0
+    return 0
+
+
+def names_for(track: Dict, cand: Optional[Dict], swap_default: bool = False) -> tuple:
+    """
+    (artist, title) to tag a mix track with: the tracklist's names, swapped when
+    the YouTube match shows the DJ wrote "Song - Artist". When this track alone
+    can't tell, `swap_default` (what most of the mix's tracks showed) decides.
+    """
+    artist, title = track.get("artist") or "", track.get("title") or ""
+    if not artist:
+        if cand:
+            return cand.get("artist") or "Unknown", cand.get("title") or title
+        return "Unknown", title
+    vote = swap_vote(track, cand)
+    if vote > 0 or (vote == 0 and swap_default):
+        return title, artist
+    return artist, title
+
+
+def mix_is_reversed(pairs: List[tuple]) -> bool:
+    """pairs = [(track, best candidate)]: does most of this tracklist read "Song - Artist"?"""
+    return sum(swap_vote(t, c) for t, c in pairs) > 0
