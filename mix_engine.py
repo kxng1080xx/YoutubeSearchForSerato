@@ -12,11 +12,13 @@ studio version of each on YouTube.
 """
 
 import asyncio
+import json
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
@@ -24,7 +26,13 @@ from typing import Callable, Dict, List, Optional
 import certifi
 import yt_dlp
 
+from serato_crate import ensure_directories
 from yt_engine import FFMPEG_EXE, search_youtube
+
+try:
+    from ytmusicapi import YTMusic
+except Exception:  # matching still works through plain YouTube search
+    YTMusic = None
 
 # aiohttp (used by shazamio) needs a CA bundle; the one macOS's Python points
 # at may not exist inside a frozen .app.
@@ -472,7 +480,7 @@ _VARIANTS = {
     "cover": 4, "karaoke": 6, "instrumental": 4, "8d": 6, "hour": 6, "loop": 4, "extended": 2,
     "acapella": 5, "cappella": 5, "boosted": 5, "mashup": 4, "dub": 2, "vip": 2, "edit": 1.5,
     "reaction": 6, "tutorial": 6, "lesson": 6, "dance": 2, "choreography": 6, "concert": 4,
-    "performance": 3, "session": 2, "teaser": 5, "snippet": 5, "preview": 5,
+    "performance": 3, "session": 2, "teaser": 5, "snippet": 5, "preview": 5, "recorded": 3,
 }
 
 
@@ -542,14 +550,147 @@ def _score(artist: str, title: str, cand: Dict) -> float:
     return score
 
 
+# ---- YouTube Music: studio songs with exact artist / title / length
+
+_ytm_local = threading.local()
+
+
+def _ytm():
+    if YTMusic is None:
+        return None
+    if getattr(_ytm_local, "client", None) is None:
+        _ytm_local.client = YTMusic()
+    return _ytm_local.client
+
+
+def music_search(artist: str, title: str, limit: int = 5) -> List[Dict]:
+    """Songs from YouTube Music's "Songs" list (official studio releases), as search candidates."""
+    try:
+        client = _ytm()
+        found = client.search(f"{artist} {title}".strip(), filter="songs", limit=limit) if client else []
+    except Exception:
+        return []
+    out = []
+    for song in found or []:
+        vid = song.get("videoId") or ""
+        if len(vid) != 11 or song.get("isAvailable") is False:
+            continue
+        names = [a.get("name") for a in song.get("artists") or [] if a.get("name")]
+        out.append({
+            "id": vid,
+            "raw_title": f"{', '.join(names)} - {song.get('title') or ''}",
+            "title": song.get("title") or "",
+            "artist": ", ".join(names),
+            "uploader": f"{names[0]} - Topic" if names else "",
+            "album": (song.get("album") or {}).get("name") or "YouTube",
+            "duration": int(song.get("duration_seconds") or 0),
+            "thumbnail": f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg",
+            "url": f"https://www.youtube.com/watch?v={vid}",
+            "downloaded": False,
+            "file_path": "",
+            "source": "music",
+        })
+    return out
+
+
+def _music_fit(artist: str, title: str, cand: Dict) -> bool:
+    """A YouTube Music song is this track: same song title, the artist among its artists, not a remix/live/etc."""
+    wanted = set(_words(artist) + _words(title))
+    if any(w in _VARIANTS and _VARIANTS[w] >= 2 and w not in wanted for w in _words(cand["title"])):
+        return False
+    for a, t in ((artist, title), (title, artist)) if artist else ((artist, title),):
+        if same_song(t, cand["title"]) and (not a or _coverage(_words(a), _words(cand["artist"])) >= 0.5):
+            return True
+    return False
+
+
+def _length_penalty(duration: int, expected: int) -> float:
+    """Uploads much longer or shorter than the studio song: extended mixes, compilations, clips."""
+    if not (duration and expected):
+        return 0
+    off = abs(duration - expected)
+    if off <= 20 or off / expected <= 0.15:
+        return 0
+    return 2 if off / expected <= 0.35 else 5
+
+
+# ---- remembered matches: songs that come back in later mixes match instantly
+
+_CACHE_LOCK = threading.Lock()
+_CACHE_FILE = ".match_cache.json"
+_KEEP = ("id", "raw_title", "title", "artist", "uploader", "album", "duration", "thumbnail", "url", "source")
+
+
+def _cache_key(artist: str, title: str) -> str:
+    """Same key for "Artist - Song" and "Song - Artist"."""
+    return " | ".join(sorted(" ".join(_words(x)) for x in (artist or "", title or "")))
+
+
+def _cache_path(base_dir: Optional[Path]) -> Path:
+    return ensure_directories(base_dir) / _CACHE_FILE
+
+
+def _cache_load(base_dir: Optional[Path]) -> Dict:
+    try:
+        return json.loads(_cache_path(base_dir).read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def cached_match(artist: str, title: str, base_dir: Optional[Path] = None) -> List[Dict]:
+    with _CACHE_LOCK:
+        cands = _cache_load(base_dir).get(_cache_key(artist, title)) or []
+    return [dict(c, score=99 if i == 0 else 50, confidence="high", cached=True) for i, c in enumerate(cands)]
+
+
+def remember_match(names: List[tuple], cands: List[Dict], base_dir: Optional[Path] = None):
+    """Store the upload that worked (first) and its alternatives under each (artist, title)."""
+    keep = [{k: c.get(k) for k in _KEEP} for c in cands[:5] if c.get("id")]
+    if not keep:
+        return
+    with _CACHE_LOCK:
+        data = _cache_load(base_dir)
+        for artist, title in names:
+            if title:
+                data[_cache_key(artist, title)] = keep
+        try:
+            path = _cache_path(base_dir)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(path)
+        except OSError:
+            pass
+
+
 def match_track(artist: str, title: str, base_dir: Optional[Path] = None, limit: int = 6) -> List[Dict]:
     """
     Best YouTube uploads for a track, best first. Each candidate gets
     `score` and `confidence` ("high" / "low").
+
+    1. a match remembered from an earlier download
+    2. YouTube Music's Songs list: the studio release, with its real length
+    3. plain YouTube search, scored, with uploads far off the studio length pushed down
     """
+    cached = cached_match(artist, title, base_dir)
+    if cached:
+        return cached[:limit]
+
     name = f"{artist} - {title}" if artist else title
-    seen, cands = set(), []
-    for query in (f"{name} official audio", name):
+    cands = music_search(artist, title)
+    for c in cands:
+        c["fit"] = _music_fit(artist, title, c)
+        c["score"] = score_candidate(artist, title, c) + (1 if c["fit"] else -4)
+    sure = [c for c in cands if c["fit"]]
+    expected = max(sure, key=lambda c: c["score"])["duration"] if sure else 0
+
+    if len(sure) >= 2:
+        queries = []                          # two studio uploads found: enough, skip the slow search
+    elif sure:
+        queries = [f"{name} official audio"]  # one more option in case that upload fails
+    else:
+        queries = [f"{name} official audio", name]
+    seen = {c["id"] for c in cands}
+    for query in queries:
         try:
             found = search_youtube(query, max_results=8, base_dir=base_dir)
         except Exception:
@@ -557,15 +698,15 @@ def match_track(artist: str, title: str, base_dir: Optional[Path] = None, limit:
         for c in found:
             if c.get("id") and c["id"] not in seen and len(c["id"]) == 11:
                 seen.add(c["id"])
-                c["score"] = score_candidate(artist, title, c)
+                c["score"] = score_candidate(artist, title, c) - _length_penalty(int(c.get("duration") or 0), expected)
                 cands.append(c)
         best = max((c["score"] for c in cands), default=0)
         if best >= 9:       # title and artist both found, plus an "official audio" style bonus
             break
     cands.sort(key=lambda c: -c["score"])
     for c in cands:
-        sure = _sure(artist, title, c) or (artist and _sure(title, artist, c))
-        c["confidence"] = "high" if sure and c["score"] >= 7 else "low"
+        ok = c.pop("fit") if "fit" in c else _sure(artist, title, c) or (artist and _sure(title, artist, c))
+        c["confidence"] = "high" if ok and c["score"] >= 7 else "low"
     return cands[:limit]
 
 

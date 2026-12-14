@@ -17,6 +17,7 @@ from PyQt6.QtWidgets import (
 )
 
 import mix_engine as me
+import yt_engine
 from serato_crate import (
     ordered_tracks,
     read_local_youtube_tracks,
@@ -219,11 +220,13 @@ class MixDownloader(QObject):
         self._cancel = True
         self.pool.shutdown(wait=False, cancel_futures=True)
 
-    def submit(self, row: int, number: int, artist: str, title: str, cands: List[Dict], replace: str = ""):
+    def submit(self, row: int, number: int, artist: str, title: str, cands: List[Dict], replace: str = "",
+               lookup: tuple = ()):
+        """`lookup` = the tracklist's (artist, title): the working upload is remembered under it too."""
         self.row_status.emit(row, "queued", "")
-        self.pool.submit(self._run, row, number, artist, title, cands, replace)
+        self.pool.submit(self._run, row, number, artist, title, cands, replace, lookup)
 
-    def _run(self, row, number, artist, title, cands, replace):
+    def _run(self, row, number, artist, title, cands, replace, lookup=()):
         if self._cancel:
             self.row_done.emit(row, "")
             return
@@ -246,6 +249,8 @@ class MixDownloader(QObject):
                     track_number=number,
                 )
                 self.row_status.emit(row, "✓ in crate" + (" (another upload)" if attempt else ""), "ok")
+                rest = [c for i, c in enumerate(cands) if i != attempt and c.get("confidence") == "high"]
+                me.remember_match([(artist, title)] + ([lookup] if lookup else []), [cand] + rest, self.base_dir)
                 self.row_done.emit(row, str(path))
                 return
             except Exception as e:
@@ -254,7 +259,8 @@ class MixDownloader(QObject):
             self.row_status.emit(row, "stopped", "error")
         else:
             low = error.lower()
-            reason = "age-restricted" if "age" in low else "unavailable" if "unavailable" in low else error[:50]
+            reason = ("age-restricted (pick a browser under Settings → YouTube sign-in)" if "age" in low
+                      else "unavailable" if "unavailable" in low else error[:50])
             self.row_status.emit(row, f"failed: {reason}", "error")
         self.row_done.emit(row, "")
 
@@ -669,7 +675,8 @@ class MixPage(QWidget):
         ordered = [cands[picked]] + [c for i, c in enumerate(cands) if i != picked and c["confidence"] == "high"]
         t = self.tracks[row]
         self._dl[row] = "queued"
-        self._downloader.submit(row, row + 1, t["artist"] or "Unknown", t["title"], ordered, replace)
+        self._downloader.submit(row, row + 1, t["artist"] or "Unknown", t["title"], ordered, replace,
+                                lookup=(t.get("artist") or "", t.get("title") or ""))
         self._update_bar()
         self._refresh_build_btn()
         if not self.stop_btn.isVisible():
@@ -934,6 +941,19 @@ class SettingsPage(QWidget):
         self.folder.setReadOnly(True)
         row("Music folder", self.folder, _button("Browse…", self.browse), _button("Open", lambda: open_folder(ov.base_dir())))
 
+        self.signin = QComboBox()
+        self.signin.addItem("Off", "")
+        for name in (("Safari", "Chrome", "Firefox", "Brave", "Edge") if IS_MAC else ("Chrome", "Edge", "Firefox", "Brave")):
+            self.signin.addItem(name, name.lower())
+        self.signin.currentIndexChanged.connect(self._signin_changed)
+        row("YouTube sign-in", self.signin)
+        lay.addWidget(_label(
+            "Age-restricted songs need a signed-in YouTube. Pick the browser you're signed in to YouTube with and the "
+            "app uses that sign-in only for those songs. "
+            + ("macOS may ask to allow access to the browser's saved passwords (Chrome / Brave / Edge), or Safari "
+               "needs Full Disk Access for this app." if IS_MAC else
+               "Close Chrome / Edge first if it says the cookie database is locked."), "muted"))
+
         self.chk_clear = QCheckBox("Clear the search box after a deck drop")
         self.chk_clear.toggled.connect(lambda v: s.setValue("clear_search_on_drop", v))
         self.chk_focus = QCheckBox("Hand focus back to the DJ app after a deck drop")
@@ -944,6 +964,11 @@ class SettingsPage(QWidget):
             lay.addWidget(c)
         lay.addStretch(1)
 
+    def _signin_changed(self, _i: int):
+        browser = self.signin.currentData() or ""
+        self.ov.settings.setValue("cookies_browser", browser)
+        yt_engine.COOKIES_BROWSER = browser
+
     def browse(self):
         chosen = QFileDialog.getExistingDirectory(self, "Select the music download folder", str(self.ov.base_dir()))
         if chosen:
@@ -952,7 +977,8 @@ class SettingsPage(QWidget):
             self.ov.refresh_crates()
 
     def showEvent(self, e):
-        for combo, value in ((self.dj, self.ov.dj_target()), (self.fmt, self.ov.audio_format())):
+        for combo, value in ((self.dj, self.ov.dj_target()), (self.fmt, self.ov.audio_format()),
+                             (self.signin, yt_engine.COOKIES_BROWSER)):
             combo.blockSignals(True)
             combo.setCurrentIndex(max(0, combo.findData(value)))
             combo.blockSignals(False)

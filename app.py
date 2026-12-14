@@ -12,6 +12,7 @@ see main_window.py) plus this compact always-on-top search bar. ⤢ / ⤡ switch
 
 from ui_common import *  # noqa: F401,F403  (helpers, workers and widgets shared with the full window)
 from main_window import MainWindow
+import yt_engine
 
 
 # ---------------------------------------------------------------- overlay
@@ -30,6 +31,7 @@ class Overlay(SearchMixin, QWidget):
         self.setWindowTitle("Serato YouTube")
 
         self.settings = QSettings("SeratoYouTube", "Overlay")
+        yt_engine.COOKIES_BROWSER = str(self.settings.value("cookies_browser", "") or "")
         self._drag_offset: Optional[QPoint] = None
         self._search_token = 0
         self._search_workers: List[SearchWorker] = []

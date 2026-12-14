@@ -4,7 +4,7 @@ Compact always-on-top PyQt6 overlay: search YouTube, click to download tagged
 audio into `~/Music/YouTube`, drag the row onto a Serato / VirtualDJ deck.
 Downloads are written into a Serato `YouTube` crate in `~/Music/_Serato_/Subcrates`.
 
-Last updated: 2026-12-13
+Last updated: 2026-12-14
 
 ## Layout
 
@@ -81,6 +81,23 @@ Last updated: 2026-12-13
 
 Tested: tracklist mix (24 tracks) → matched, 4 downloaded into an ordered crate, Serato
 crate order + tags + VirtualDJ m3u checked. Shazam recognised a single clip correctly.
+
+## Done (2026-12-14): faster, steadier matching
+
+1. **YouTube Music search** (`ytmusicapi`, `mix_engine.music_search`): the "Songs" list gives the
+   studio release with exact artist / title / length. `_music_fit` = same song title (`same_song`),
+   artist among its artists, no remix/live/etc. unless asked. Two fitting songs → no yt-dlp search
+   (~1 s a track instead of ~5 s); one → one extra search for a fallback upload; none → old search.
+2. **Length check**: plain YouTube uploads far off the studio length lose points (`_length_penalty`).
+3. **Remembered matches**: `<music folder>/.match_cache.json`; written after each successful mix
+   download (the upload that worked first), keyed so "Artist - Song" = "Song - Artist".
+4. Matching already ran four tracks at a time (`MatchWorker`).
+5. **YouTube sign-in** (Settings, `cookies_browser`): `download_youtube_track` retries an
+   age-restricted video with `cookiesfrombrowser`. Untested with a real signed-in browser.
+   Workflows install the newest yt-dlp on top of the pinned one and rebuild every Monday.
+   Serato crate order: Serato DJ Pro 4 rebuilds dragged crates in its own order; sort by the
+   track-number column (numbers come from our `trkn`/`TRCK` tags).
+- Careful: tests that call `download_youtube_track` write real crates into `~/Music/_Serato_/Subcrates`.
 
 ## Not yet verified / next steps
 

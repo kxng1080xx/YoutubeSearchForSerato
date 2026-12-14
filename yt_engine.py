@@ -126,6 +126,12 @@ def search_youtube(
     return results
 
 
+# Browser whose YouTube sign-in is borrowed for videos that need one (age-restricted).
+# "" = never. Set from Settings → YouTube sign-in.
+COOKIES_BROWSER = ""
+_NEEDS_SIGN_IN = re.compile(r"sign in|age.restricted|confirm your age|inappropriate", re.I)
+
+
 def download_youtube_track(
     item: Dict,
     progress_callback: Optional[Callable[[float, str], None]] = None,
@@ -217,8 +223,15 @@ def download_youtube_track(
             }
 
     url = item.get("url") or f"https://www.youtube.com/watch?v={vid}"
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        ydl.download([url])
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ydl.download([url])
+    except yt_dlp.utils.DownloadError as e:
+        if not (COOKIES_BROWSER and _NEEDS_SIGN_IN.search(str(e))):
+            raise
+        # Age-restricted: try again signed in, with the browser's YouTube cookies.
+        with yt_dlp.YoutubeDL(dict(ydl_opts, cookiesfrombrowser=(COOKIES_BROWSER,))) as ydl:
+            ydl.download([url])
 
     if not final_file.exists():
         candidates = sorted(

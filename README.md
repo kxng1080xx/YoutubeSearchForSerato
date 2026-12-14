@@ -20,16 +20,20 @@ as a crate:
 1. It finds the tracks, in order: from the video's chapters, the tracklist in
    the description, or a tracklist in the comments. If there is none, it
    downloads the mix audio and identifies a clip every 30 seconds with Shazam.
-2. For each track it searches YouTube and picks the studio version: "(Official
-   Audio)" uploads and "Artist - Topic" channels first, never live versions,
-   remixes or sped-up edits unless the tracklist says so. Uncertain matches
+2. For each track it looks in YouTube Music's Songs list first (the studio
+   release, with its real length), then searches YouTube: "(Official Audio)"
+   uploads and "Artist - Topic" channels first, never live versions, remixes,
+   sped-up edits or uploads far off the song's length unless the tracklist
+   says so. Songs it has downloaded before match instantly. Uncertain matches
    are marked ⚠; pick another upload from the list or double-click the
    track to fix its name (or paste a YouTube link).
 3. **Download & build crate** saves them as `01 - Artist - Title`,
    `02 - …` with track numbers in the tags, into a crate named after the mix.
-   Serato lists the crate in mix order; VirtualDJ gets an ordered playlist
-   (Lists & Advice → Playlists). If an upload is age-restricted or removed,
-   the next best one is used.
+   In Serato, sort the crate by the track-number column for mix order;
+   VirtualDJ gets an ordered playlist (Lists & Advice → Playlists). If an
+   upload is removed, the next best one is used. For age-restricted songs,
+   pick the browser you're signed in to YouTube with under Settings →
+   YouTube sign-in.
 
 Shazam recognition uses the unofficial `shazamio` library. Shazam rate-limits
 heavy use: the app sends one clip at a time and waits a minute when asked to

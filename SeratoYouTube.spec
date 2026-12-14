@@ -6,7 +6,8 @@ binaries = []
 hiddenimports = []
 datas += collect_data_files('imageio_ffmpeg')
 # Mix → Crate's Shazam recognition: shazamio plus its compiled core.
-for pkg in ('shazamio', 'shazamio_core'):
+# ytmusicapi: YouTube Music song search for matching (ships locale files).
+for pkg in ('shazamio', 'shazamio_core', 'ytmusicapi'):
     d, b, h = collect_all(pkg)
     datas += d
     binaries += b
