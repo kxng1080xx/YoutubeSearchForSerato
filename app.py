@@ -56,6 +56,13 @@ class Overlay(SearchMixin, QWidget):
     def active_crate(self) -> str:
         return str(self.settings.value("active_crate", "YouTube") or "YouTube")
 
+    def mix_downloads(self) -> int:
+        """How many Mix → Crate tracks download at once (Settings)."""
+        try:
+            return max(1, min(8, int(self.settings.value("mix_downloads", 3))))
+        except (TypeError, ValueError):
+            return 3
+
     def audio_format(self) -> str:
         return str(self.settings.value("audio_format", "m4a") or "m4a")
 

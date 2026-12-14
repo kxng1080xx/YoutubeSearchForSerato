@@ -3,7 +3,9 @@ Full window: Search, Mix → Crate, Crates and Settings in one place.
 The compact always-on-top bar (app.Overlay) is the other mode; both share settings.
 """
 
+import random
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from PyQt6.QtCore import QObject
@@ -202,7 +204,7 @@ class MatchWorker(QThread):
 
 class MixDownloader(QObject):
     """
-    Downloads mix tracks into one crate as they are matched, three at a time, each saved as
+    Downloads mix tracks into one crate as they are matched, several at a time (Settings), each saved as
     "NN - Artist - Title" so the crate keeps mix order. Falls back to the next upload when
     YouTube refuses one (age-restricted, removed, blocked here).
     """
@@ -210,10 +212,10 @@ class MixDownloader(QObject):
     row_status = pyqtSignal(int, str, str)  # row, text, state: loading / ok / error
     row_done = pyqtSignal(int, str)         # row, file path ("" = failed or stopped)
 
-    def __init__(self, crate: str, audio_format: str, base_dir: Path):
+    def __init__(self, crate: str, audio_format: str, base_dir: Path, workers: int = 3):
         super().__init__()
         self.crate, self.audio_format, self.base_dir = crate, audio_format, base_dir
-        self.pool = ThreadPoolExecutor(3)
+        self.pool = ThreadPoolExecutor(max(1, min(8, workers)))
         self._cancel = False
 
     def cancel(self):
@@ -233,12 +235,19 @@ class MixDownloader(QObject):
         if replace:
             Path(replace).unlink(missing_ok=True)  # a different upload was picked for this track
         error = ""
-        for attempt, cand in enumerate(cands[:3]):
+        # A 403 usually means YouTube is refusing because many downloads run at once:
+        # wait a moment and try the same upload again before falling back to another one.
+        tries = [(i, c, retry) for i, c in enumerate(cands[:3]) for retry in (False, True)]
+        for attempt, cand, retry in tries:
             if self._cancel:
                 break
+            if retry and "403" not in error:
+                continue
+            if retry:
+                time.sleep(4 + random.random() * 4)
             note = "" if attempt == 0 else f" (upload {attempt + 1})"
             try:
-                self.row_status.emit(row, "0%" + note, "loading")
+                self.row_status.emit(row, ("retrying " if retry else "") + "0%" + note, "loading")
                 path = download_youtube_track(
                     dict(cand, artist=artist, title=title),
                     progress_callback=lambda pct, _m: self.row_status.emit(row, f"{pct:.0f}%{note}", "loading"),
@@ -665,7 +674,7 @@ class MixPage(QWidget):
             self.crate_name.setText(self._crate_locked)
             self.crate_name.setProperty("auto", False)
             self.crate_name.setEnabled(False)
-            d = MixDownloader(self._crate_locked, self.ov.audio_format(), self.ov.base_dir())
+            d = MixDownloader(self._crate_locked, self.ov.audio_format(), self.ov.base_dir(), self.ov.mix_downloads())
             d.row_status.connect(self._on_dl_status)
             d.row_done.connect(self._on_dl_done)
             self._downloader = d
@@ -937,6 +946,16 @@ class SettingsPage(QWidget):
         self.fmt.currentIndexChanged.connect(lambda _i: s.setValue("audio_format", self.fmt.currentData()))
         row("Audio quality", self.fmt)
 
+        self.parallel = QComboBox()
+        for n in (2, 3, 4, 6, 8):
+            self.parallel.addItem(f"{n} at a time" + ("  (default)" if n == 3 else ""), n)
+        self.parallel.currentIndexChanged.connect(lambda _i: s.setValue("mix_downloads", self.parallel.currentData()))
+        row("Mix downloads", self.parallel)
+        lay.addWidget(_label(
+            "How many Mix → Crate tracks download at once. More is faster on a fast connection, but YouTube may "
+            "refuse some downloads when too many run together (they fall back to another upload). "
+            "Applies to the next mix.", "muted"))
+
         self.folder = QLineEdit()
         self.folder.setReadOnly(True)
         row("Music folder", self.folder, _button("Browse…", self.browse), _button("Open", lambda: open_folder(ov.base_dir())))
@@ -978,6 +997,7 @@ class SettingsPage(QWidget):
 
     def showEvent(self, e):
         for combo, value in ((self.dj, self.ov.dj_target()), (self.fmt, self.ov.audio_format()),
+                             (self.parallel, self.ov.mix_downloads()),
                              (self.signin, yt_engine.COOKIES_BROWSER)):
             combo.blockSignals(True)
             combo.setCurrentIndex(max(0, combo.findData(value)))
