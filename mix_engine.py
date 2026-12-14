@@ -271,6 +271,13 @@ def shazam_identify(
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def same_song(a: str, b: str) -> bool:
+    """Titles of one song, ignoring "(Radio Edit)", "[Remastered]", "(feat. …)" and the like."""
+    base = lambda t: _words(re.sub(r"\s*[\(\[][^\)\]]*[\)\]]", "", t or "")) or _words(t)
+    wa, wb = base(a), base(b)
+    return bool(wa and wb) and min(_coverage(wa, wb), _coverage(wb, wa)) >= 0.8
+
+
 def _is_blend(artist: str, title: str) -> bool:
     """Shazam sometimes matches another DJ's medley ("DJ X - Song A, Song B"): not a real song."""
     t = title.lower()
@@ -327,7 +334,8 @@ def recognize_audio(
                         t = None  # another DJ's blend: listen again a bit later instead
                     if t:
                         key = t.get("key") or t.get("title")
-                        new = key not in {h["key"] for h in hits.values()}
+                        new = not any(h["key"] == key or same_song(h["title"], t.get("title") or "")
+                                      for h in hits.values())
                         hit = hits[offset] = {"key": key,
                                               "artist": t.get("subtitle") or "", "title": t.get("title") or ""}
                         if new and on_track:
@@ -436,7 +444,7 @@ def identify_mix(
         def heard(t: Dict):
             emitted.append(t)
             t["fixed"] = True
-            same = next((s for s in listed if _coverage(_words(s["title"]), _words(t["title"])) >= 0.75), None)
+            same = next((s for s in listed if same_song(s["title"], t["title"])), None)
             if same:
                 t["video_id"] = same["video_id"]  # YouTube named the official track for this one
             if on_track:

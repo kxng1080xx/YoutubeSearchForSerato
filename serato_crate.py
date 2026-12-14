@@ -129,6 +129,19 @@ def build_crate_bytes(track_paths: List[Path]) -> bytes:
     version_str = "1.0/Serato ScratchLive Crate".encode("utf-16-be")
     chunks = [b"vrsn" + struct.pack(">I", len(version_str)) + version_str]
 
+    def block(tag: bytes, body: bytes) -> bytes:
+        return tag + struct.pack(">I", len(body)) + body
+
+    def text(tag: bytes, value: str) -> bytes:
+        return block(tag, value.encode("utf-16-be"))
+
+    # Sort by the track-number column ("track", read from the files' trkn/TRCK tags), so a
+    # mix crate lists in mix order whatever order Serato keeps the files in; show it first.
+    chunks.append(block(b"osrt", text(b"tvcn", "track") + block(b"brev", b"\x00")))
+    for column, width in (("track", "30"), ("song", "250"), ("artist", "250"), ("bpm", "30"),
+                          ("key", "30"), ("album", "250"), ("length", "60"), ("comment", "250")):
+        chunks.append(block(b"ovct", text(b"tvcn", column) + text(b"tvcw", width)))
+
     for p in track_paths:
         if not p.exists():
             continue
