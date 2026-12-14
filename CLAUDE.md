@@ -18,6 +18,7 @@ Last updated: 2026-12-13
 | `serato_crate.py` | Music/Serato folders, `.crate` writer, audio tagging (mutagen) |
 | `SeratoYouTube.spec` | PyInstaller spec for the Windows one-file exe |
 | `.github/workflows/build-macos.yml` | macOS builds on GitHub Actions |
+| `.github/workflows/build-windows.yml` | Windows exe on GitHub Actions (uses `SeratoYouTube.spec`) |
 
 - Repo: https://github.com/kxng1080xx/YoutubeSearchForSerato (public, `main`)
 - Songs (`YouTube/`, `Subcrates/`), `.venv`, `build/`, `dist/`, `*.exe` are gitignored.
@@ -28,8 +29,9 @@ Last updated: 2026-12-13
 - Windows exe: `.venv\Scripts\pyinstaller.exe --noconfirm SeratoYouTube.spec`,
   then copy `dist\SeratoYouTube.exe` to the project root. On launch the app
   refreshes a copy on the Desktop (`_sync_desktop_copy`).
-- macOS: push to `main` → Actions builds `SeratoYouTube-macOS-intel.zip` and
-  `SeratoYouTube-macOS-arm64.zip` (artifacts). Tag `v*` also attaches them to a release.
+- GitHub Actions, on every push to `main`: `SeratoYouTube-macOS-intel.zip`,
+  `SeratoYouTube-macOS-arm64.zip` and `SeratoYouTube-Windows.zip` (artifacts). Tag `v*`
+  also attaches all three to a release. `SeratoYouTube.spec` has CRLF line endings: keep them.
 - `.venv` uses Python 3.14 (`C:\Python314`). It was recreated after the move;
   rebuild it with `python -m venv .venv` + `pip install -r requirements.txt` if broken.
 

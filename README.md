@@ -52,7 +52,8 @@ When you drop a track onto a deck, the list switches to what to play next and th
 Run `SeratoYouTube.exe`, or `Launch Serato YouTube.bat` from source.
 `Ctrl+Shift+Y` shows and hides the bar from anywhere.
 
-Build: `pyinstaller SeratoYouTube.spec`
+Download `SeratoYouTube-Windows.zip` from the latest [Actions run](../../actions)
+(or a release), or build it yourself: `pyinstaller SeratoYouTube.spec`
 
 ## macOS
 
