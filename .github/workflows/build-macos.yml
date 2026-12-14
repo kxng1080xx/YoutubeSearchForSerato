@@ -21,7 +21,7 @@ jobs:
             arch: arm64
     runs-on: ${{ matrix.runner }}
     env:
-      ZIP: SeratoYouTube-macOS-${{ matrix.arch }}.zip
+      DMG: SeratoYouTube-macOS-${{ matrix.arch }}.dmg
     steps:
       - uses: actions/checkout@v4
 
@@ -47,16 +47,21 @@ jobs:
       - name: Check architecture
         run: file dist/SeratoYouTube.app/Contents/MacOS/SeratoYouTube
 
-      - name: Zip (ditto keeps the bundle's symlinks and permissions)
-        run: ditto -c -k --keepParent dist/SeratoYouTube.app "$ZIP"
+      - name: Build DMG (app + Applications shortcut for drag-to-install)
+        run: |
+          mkdir -p dmg
+          ditto dist/SeratoYouTube.app dmg/SeratoYouTube.app
+          ln -s /Applications dmg/Applications
+          hdiutil create -volname SeratoYouTube -srcfolder dmg \
+            -fs HFS+ -format UDZO -ov "$DMG"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
-          name: SeratoYouTube-macOS-${{ matrix.arch }}
-          path: ${{ env.ZIP }}
+          path: ${{ env.DMG }}
+          archive: false   # plain .dmg download, not wrapped in a zip
 
       - name: Attach to release (tags only)
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" "$ZIP" --generate-notes || gh release upload "$GITHUB_REF_NAME" "$ZIP" --clobber
+        run: gh release create "$GITHUB_REF_NAME" "$DMG" --generate-notes || gh release upload "$GITHUB_REF_NAME" "$DMG" --clobber

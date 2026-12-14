@@ -57,11 +57,10 @@ Download `SeratoYouTube-Windows.zip` from the latest [Actions run](../../actions
 
 ## macOS
 
-Download the zip for your Mac from the latest
-[Actions run](../../actions) (or a release): `SeratoYouTube-macOS-intel.zip`
-for Intel Macs, `SeratoYouTube-macOS-arm64.zip` for Apple Silicon (M1 and
-later). Unzip and move
-`SeratoYouTube.app` to Applications.
+Download the disk image for your Mac from the latest
+[Actions run](../../actions) (or a release): `SeratoYouTube-macOS-intel.dmg`
+for Intel Macs, `SeratoYouTube-macOS-arm64.dmg` for Apple Silicon (M1 and
+later). Open it and drag `SeratoYouTube.app` onto Applications.
 
 The app is not signed, so the first launch needs one of:
 

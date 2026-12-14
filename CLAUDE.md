@@ -29,8 +29,8 @@ Last updated: 2026-12-13
 - Windows exe: `.venv\Scripts\pyinstaller.exe --noconfirm SeratoYouTube.spec`,
   then copy `dist\SeratoYouTube.exe` to the project root. On launch the app
   refreshes a copy on the Desktop (`_sync_desktop_copy`).
-- GitHub Actions, on every push to `main`: `SeratoYouTube-macOS-intel.zip`,
-  `SeratoYouTube-macOS-arm64.zip` and `SeratoYouTube-Windows.zip` (artifacts). Tag `v*`
+- GitHub Actions, on every push to `main`: `SeratoYouTube-macOS-intel.dmg`,
+  `SeratoYouTube-macOS-arm64.dmg` and `SeratoYouTube-Windows.zip` (artifacts). Tag `v*`
   also attaches all three to a release. `SeratoYouTube.spec` has CRLF line endings: keep them.
 - `.venv` uses Python 3.14 (`C:\Python314`). It was recreated after the move;
   rebuild it with `python -m venv .venv` + `pip install -r requirements.txt` if broken.
